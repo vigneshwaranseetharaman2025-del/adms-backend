@@ -17,6 +17,7 @@ const {
   uploadChatMedia,
   streamChatMedia,
 } = require('../controllers/chatController');
+const share = require('../controllers/chatShareController');
 const { getCallHistory, deleteCallHistoryItem, clearCallHistory } = require('../controllers/callController');
 
 const upload = multer({
@@ -50,5 +51,14 @@ router.delete('/calls', authenticateToken, clearCallHistory);
 // Key passed as a query param (?key=chat/photos/...) rather than a path
 // wildcard, since Express 5's path-to-regexp v8 reworked wildcard syntax.
 router.get('/media', authenticateToken, streamChatMedia);
+
+// --- Sharing photos and documents outside ADMS (Microsoft Teams, other apps, links) ---
+// Public on purpose: the signed token in the URL is the permission, for one file, until it expires.
+router.get('/shared/:token', share.openSharedFile);
+router.post('/messages/:id/share-link', authenticateToken, share.createShareLink);
+router.post('/messages/:id/share/teams', authenticateToken, share.shareToTeams);
+router.get('/share-targets', authenticateToken, share.listTargets);
+router.post('/share-targets', authenticateToken, share.createTarget);
+router.delete('/share-targets/:id', authenticateToken, share.deleteTarget);
 
 module.exports = router;

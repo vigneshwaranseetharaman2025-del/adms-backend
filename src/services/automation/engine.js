@@ -186,17 +186,27 @@ const isPermanentRejection = (error) => {
   return code >= 550 && code <= 559;
 };
 
-// Scheduled emails carry their own sender (From name / email / Reply-To); cached briefly per scheduled email.
-const scheduledSenders = new Map();
-const senderFor = async (log) => {
-  if (!log.scheduledEmailId) return getSenderIdentity();
-  const hit = scheduledSenders.get(log.scheduledEmailId);
+// Scheduled emails and automations carry their own sender (From name / email / Reply-To), cached briefly.
+const senderCache = new Map();
+// alwaysResolve: scheduled emails always go through resolveSender (defaults filled in), as before.
+// Automations without a chosen sender keep using the default sender identity.
+const cachedSender = async (key, load, alwaysResolve = false) => {
+  const hit = senderCache.get(key);
   if (hit && hit.until > Date.now()) return hit.headers;
-  const details = await scheduledEmailModel.findScheduledSender(log.scheduledEmailId);
-  const { headers } = await resolveSender(details || {});
-  scheduledSenders.set(log.scheduledEmailId, { headers, until: Date.now() + 60000 });
+  const details = await load();
+  const headers = alwaysResolve || (details && (details.fromEmail || details.fromName))
+    ? (await resolveSender(details || {})).headers
+    : await getSenderIdentity();
+  senderCache.set(key, { headers, until: Date.now() + 60000 });
   return headers;
 };
+const senderFor = async (log) => {
+  if (log.scheduledEmailId) return cachedSender(`s:${log.scheduledEmailId}`, () => scheduledEmailModel.findScheduledSender(log.scheduledEmailId), true);
+  if (log.automationId) return cachedSender(`a:${log.automationId}`, () => automationModel.findAutomationSender(log.automationId));
+  return getSenderIdentity();
+};
+/** Called when an automation's sender changes so the next email uses it straight away. */
+const forgetSender = (automationId) => senderCache.delete(`a:${automationId}`);
 
 const sendOne = async (log) => {
   try {
@@ -355,5 +365,5 @@ const processScheduledTriggers = async (limit = 5) => {
 
 module.exports = {
   WORKER_ID, processEnrollments, processEmailQueue, processScheduledEmails, processScheduledTriggers,
-  computeNextScheduledRun, evaluateCondition, runEnrollment, isPermanentRejection,
+  computeNextScheduledRun, evaluateCondition, runEnrollment, isPermanentRejection, forgetSender,
 };

@@ -58,6 +58,11 @@ const initAutomationSchema = async () => {
     );
   `);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_automations_trigger ON automations(trigger_type, status);`);
+  // Sender details chosen when an automation is started or resumed (From name / From email / Reply-To).
+  // Empty means "use the server default sender".
+  for (const col of ['from_name VARCHAR(100)', 'from_email VARCHAR(320)', 'reply_to VARCHAR(320)']) {
+    await pool.query(`ALTER TABLE automations ADD COLUMN IF NOT EXISTS ${col};`);
+  }
 
   // One row per contact going through an automation. This IS the persisted
   // execution state: current step, when to resume, lock, attempts, errors.

@@ -2,7 +2,8 @@ const pool = require('../config/db');
 
 const AUTOMATION_FIELDS = `a.id, a.name, a.description, a.status, a.trigger_type AS "triggerType", a.trigger_config AS "triggerConfig",
   a.workflow, a.allow_reentry AS "allowReentry", a.next_run_at AS "nextRunAt", a.last_run_at AS "lastRunAt",
-  a.activated_at AS "activatedAt", a.created_by AS "createdBy", a.created_at AS "createdAt", a.updated_at AS "updatedAt"`;
+  a.activated_at AS "activatedAt", a.from_name AS "fromName", a.from_email AS "fromEmail", a.reply_to AS "replyTo",
+  a.created_by AS "createdBy", a.created_at AS "createdAt", a.updated_at AS "updatedAt"`;
 
 const STATS_JOIN = `
   LEFT JOIN LATERAL (
@@ -50,6 +51,16 @@ const setAutomationStatus = async (id, status, nextRunAt) => (await pool.query(
      activated_at = CASE WHEN $2::varchar = 'active' AND activated_at IS NULL THEN NOW() ELSE activated_at END,
      next_run_at = $3::timestamptz, updated_at = NOW()
    WHERE id = $1 RETURNING id`, [id, status, nextRunAt]
+)).rows[0] || null;
+
+/** Saves the sender identity used for every email this automation sends. Null values fall back to the default. */
+const setAutomationSender = async (id, { fromName = null, fromEmail = null, replyTo = null } = {}) => (await pool.query(
+  `UPDATE automations SET from_name = $2, from_email = $3, reply_to = $4, updated_at = NOW() WHERE id = $1 RETURNING id`,
+  [id, fromName || null, fromEmail || null, replyTo || null]
+)).rows[0] || null;
+
+const findAutomationSender = async (id) => (await pool.query(
+  `SELECT from_name AS "fromName", from_email AS "fromEmail", reply_to AS "replyTo" FROM automations WHERE id = $1`, [id]
 )).rows[0] || null;
 
 /** Deleting cancels anything still queued, keeps sent logs for reporting. */
@@ -203,6 +214,7 @@ const getDashboardSummary = async () => (await pool.query(
 )).rows[0];
 
 module.exports = {
+  setAutomationSender, findAutomationSender,
   listAutomations, findAutomationById, createAutomation, updateAutomation, setAutomationStatus, deleteAutomation,
   findActiveAutomationsByTrigger, enrollContact, claimDueEnrollments, saveEnrollmentState, touchAutomationsRun,
   recordStepRun, listEnrollments, listEnrollmentSteps, listStepEmailStats, listStepReach, listAutomationErrors,

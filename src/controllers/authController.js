@@ -438,6 +438,10 @@ const logout = async (req, res, next) => {
     }
 
     await clearRefreshToken(userId);
+    // Stop device notifications on the device that signed out (other devices keep theirs).
+    if (req.body?.pushEndpoint) {
+      await require('../services/push').removeSubscription(String(req.body.pushEndpoint), userId).catch(() => {});
+    }
     res.json({ message: 'Logged out successfully.' });
   } catch (error) {
     next(error);

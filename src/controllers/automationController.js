@@ -163,6 +163,19 @@ const changeStatus = (target) => async (req, res, next) => {
     if (target === 'active') {
       const problem = await checkReadyToActivate(automation);
       if (problem) return res.status(400).json({ message: problem });
+      // Sender chosen in the start / resume dialog. Same rules as campaigns: only the configured
+      // address or an address at a verified sender domain.
+      const body = req.body || {};
+      if (['fromName', 'fromEmail', 'replyTo'].some((k) => k in body)) {
+        try {
+          const sender = await resolveSender({ fromName: body.fromName, fromEmail: body.fromEmail, replyTo: body.replyTo });
+          await automationModel.setAutomationSender(id, { fromName: sender.name, fromEmail: sender.email, replyTo: sender.replyTo });
+          require('../services/automation/engine').forgetSender(id);
+        } catch (error) {
+          if (error instanceof SenderError) return res.status(400).json({ message: error.message, code: error.code });
+          throw error;
+        }
+      }
       if (automation.triggerType === 'scheduled') nextRunAt = await computeNextScheduledRun(automation.triggerConfig);
     }
     await automationModel.setAutomationStatus(id, target, nextRunAt);

@@ -358,7 +358,7 @@ const markAllPendingDeliveredForUser = async (userId) => {
      WHERE me.conversation_id = m.conversation_id
        AND me.user_id = $1
        AND m.sender_id != $1
-       AND m.status = 'sent'
+       AND m.status IN ('sent', 'notified')
      RETURNING m.id, m.conversation_id, m.sender_id`,
     [userId]
   );
@@ -402,8 +402,20 @@ const clearConversationForUser = async (conversationId, userId) => {
 const markMessageDelivered = async (messageId) => {
   const result = await pool.query(
     `UPDATE messages SET status = 'delivered', delivered_at = NOW()
-     WHERE id = $1 AND status = 'sent'
+     WHERE id = $1 AND status IN ('sent', 'notified')
      RETURNING *`,
+    [messageId]
+  );
+  return result.rows[0] || null;
+};
+
+// The recipient's device showed a notification for this message (their app was closed).
+// Only moves 'sent' forward: a message already delivered or read stays as it is.
+const markMessageNotified = async (messageId) => {
+  const result = await pool.query(
+    `UPDATE messages SET status = 'notified', notified_at = NOW()
+     WHERE id = $1 AND status = 'sent'
+     RETURNING id, conversation_id, sender_id, notified_at`,
     [messageId]
   );
   return result.rows[0] || null;
@@ -433,6 +445,7 @@ const getUserLastSeen = async (userId) => {
 };
 
 module.exports = {
+  markMessageNotified,
   isDirectWithDeletedUser,
   getOrCreateDirectConversation,
   findConversationsForUser,

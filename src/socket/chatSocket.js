@@ -1,5 +1,7 @@
 const chatModel = require('../models/chatModel');
 const callModel = require('../models/callModel');
+const { postMessage, markRead, ChatError, displayName } = require('../services/chat/messaging');
+const push = require('../services/push');
 
 // In-memory presence registry: userId -> Set of socket ids (a user can have
 // multiple tabs/devices open at once, all counted as "online").
@@ -120,55 +122,17 @@ const registerChatSocket = (io) => {
           sizeBytes = null,
         } = data || {};
 
-        const allowed = await chatModel.isParticipant(conversationId, socket.user.id);
-        if (!allowed) {
-          if (typeof ack === 'function') ack({ error: 'Not a participant of this conversation.' });
-          return;
-        }
-        if (await chatModel.isDirectWithDeletedUser(conversationId)) {
-          if (typeof ack === 'function') ack({ error: 'This person\'s account was deleted. Messages can no longer be sent here.' });
-          return;
-        }
-
-        const message = await chatModel.createMessage({
-          conversation_id: conversationId,
-          sender_id: socket.user.id,
-          content,
-          message_type: messageType,
-          storage_key: storageKey,
-          thumbnail_key: thumbnailKey,
-          original_filename: originalFilename,
-          mime_type: mimeType,
-          size_bytes: sizeBytes,
+        const payload = await postMessage(io, {
+          conversationId, senderId: socket.user.id, content, messageType, storageKey, thumbnailKey,
+          originalFilename, mimeType, sizeBytes, tempId,
         });
-
-        const participantIds = await chatModel.findParticipantIds(conversationId);
-        const recipientIds = participantIds.filter((id) => String(id) !== userId);
-        const payload = { ...message, tempId };
-
-        // Broadcast to every participant's personal room (covers multi-device
-        // sync for the sender too) rather than a conversation room, since a
-        // client only needs to be logged in — not "inside" the thread — to
-        // receive it.
-        participantIds.forEach((id) => io.to(userRoom(id)).emit('message:new', payload));
-
-        // If the recipient is online right now, flip to 'delivered' immediately.
-        const onlineRecipients = recipientIds.filter((id) => isUserOnline(id));
-        if (onlineRecipients.length > 0) {
-          const delivered = await chatModel.markMessageDelivered(message.id);
-          if (delivered) {
-            participantIds.forEach((id) =>
-              io.to(userRoom(id)).emit('message:status', {
-                messageId: message.id,
-                conversationId,
-                status: 'delivered',
-              })
-            );
-          }
-        }
 
         if (typeof ack === 'function') ack({ message: payload });
       } catch (err) {
+        if (err instanceof ChatError) {
+          if (typeof ack === 'function') ack({ error: err.message });
+          return;
+        }
         console.error('message:send failed:', err);
         if (typeof ack === 'function') ack({ error: 'Failed to send message.' });
       }
@@ -179,20 +143,7 @@ const registerChatSocket = (io) => {
     // for every inbound message in that thread.
     socket.on('conversation:read', async ({ conversationId }) => {
       try {
-        const allowed = await chatModel.isParticipant(conversationId, socket.user.id);
-        if (!allowed) return;
-
-        const readIds = await chatModel.markConversationRead(conversationId, socket.user.id);
-        if (readIds.length === 0) return;
-
-        const participantIds = await chatModel.findParticipantIds(conversationId);
-        participantIds.forEach((id) =>
-          io.to(userRoom(id)).emit('message:status:bulk', {
-            conversationId,
-            messageIds: readIds,
-            status: 'read',
-          })
-        );
+        await markRead(io, conversationId, socket.user.id);
       } catch (err) {
         console.error('conversation:read failed:', err);
       }
@@ -262,6 +213,21 @@ const registerChatSocket = (io) => {
             await callModel.finalizeCall(call.id); // never answered -> 'missed'
           } catch (err) {
             console.error('Failed to persist missed-call record (call still correctly reported unavailable):', err);
+          }
+          // The callee has no ADMS tab open: tell their devices about the missed call.
+          try {
+            const { rows: [caller] } = await require('../config/db').query('SELECT username, full_name FROM users WHERE id = $1', [socket.user.id]);
+            await push.sendToUsers([toUserId], {
+              type: 'missed-call',
+              title: `Missed ${callType === 'video' ? 'video' : 'voice'} call`,
+              body: `${displayName(caller)} tried to call you`,
+              conversationId,
+              senderId: socket.user.id,
+              senderName: displayName(caller),
+              createdAt: new Date().toISOString(),
+            }, { topic: `call${socket.user.id}` });
+          } catch (err) {
+            console.error('[push] missed-call notification failed:', err.message);
           }
         })();
         return;

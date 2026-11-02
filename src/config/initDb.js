@@ -4,6 +4,7 @@ const initEmailAssetSchema = require('./emailAssetSchema');
 const initContactSchema = require('./contactSchema');
 const initCampaignSchema = require('./campaignSchema');
 const initRbacSchema = require('./rbacSchema');
+const initNotificationSchema = require('./notificationSchema');
 
 const createTables = async () => {
   try {
@@ -328,6 +329,8 @@ const createTables = async () => {
     // Access levels, manager links, delete behaviour of user foreign keys, and the
     // default administrator (created only when no Superadmin exists).
     await initRbacSchema();
+    // Device push notifications and Microsoft Teams share targets.
+    await initNotificationSchema();
 
     await pool.query(`
       CREATE TABLE IF NOT EXISTS newsletter_sender_domains (
