@@ -51,9 +51,28 @@ class LocalFsProvider {
     return fs.createReadStream(this.getPath(key));
   }
 
+  exists(key) {
+    return fs.existsSync(path.join(this.basePath, key));
+  }
+
   async delete(key) {
     const filePath = this.getPath(key);
-    await fs.promises.unlink(filePath);
+    try {
+      await fs.promises.unlink(filePath);
+    } catch (error) {
+      // A file that is already gone must not block deleting its database record or folder.
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+
+  // Removes an empty directory (e.g. a deleted gallery folder). Never touches a directory that
+  // still holds files, and never fails the caller.
+  async removeDirIfEmpty(key) {
+    try {
+      await fs.promises.rmdir(path.join(this.basePath, key));
+    } catch (error) {
+      // not empty, missing, or in use - leave it
+    }
   }
 }
 

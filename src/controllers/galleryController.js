@@ -9,24 +9,34 @@ const {
   updateGalleryItem,
   findAllGalleryFolders,
   createGalleryFolder,
-  renameGalleryFolder,
+  ensureGalleryFolder,
+  findGalleryFolderByKey,
+  assignGalleryFolderStorageDir,
+  getFolderSequenceState,
+  updateGalleryFolder,
   updateGalleryFolderEventDate,
   updateGalleryFolderMetadata,
   deleteGalleryFolder,
   createGalleryItem,
+  setGalleryItemDimensions,
   deleteGalleryItemById,
   findGalleryComments,
   createGalleryComment,
   deleteGalleryComment,
 } = require('../models/galleryModel');
 const { recordDownload } = require('../models/dashboardModel');
+const {
+  slugify,
+  resolveExtension,
+  sequenceWidth,
+  buildSequenceName,
+  naturalCompare,
+  withFolderLock,
+} = require('../services/galleryNaming');
+const { warmRenditions, removeRenditions, readDimensions } = require('../services/galleryRenditions');
 
-const buildKey = (prefix, originalName) => {
-  const ext = originalName.includes('.') ? originalName.slice(originalName.lastIndexOf('.')) : '';
-  const hash = crypto.randomUUID();
-  const dateSegment = new Date().toISOString().slice(0, 10);
-  return `${prefix}/${dateSegment}/${hash}${ext}`;
-};
+const UNSORTED_DIR = '_unsorted';
+const UNSORTED_PREFIX = 'photo';
 
 const withUploaderName = (item) => {
   if (!item) return item;
@@ -51,43 +61,105 @@ const isValidEventDate = (value) => {
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 };
 
-const processUploadFile = async (file, folder_id, title, description, author, event_date, uploaded_by) => {
-  const originalFilename = file.originalname;
-  const mimeType = file.mimetype;
-  const sizeBytes = file.size;
-  const checksum = calculateChecksum(file.buffer);
-  const storageKey = buildKey('gallery', originalFilename);
-  let thumbnailKey = null;
+const buildThumbnail = (buffer) =>
+  sharp(buffer)
+    .resize(300, 300, {
+      fit: 'cover',
+      position: sharp.strategy.entropy,
+    })
+    .webp({ quality: 80 })
+    .toBuffer();
 
-  await storage.upload(storageKey, file.buffer, mimeType);
+// The folder's directory on disk (gallery/<dir>/). Assigned once, the first time a folder receives
+// an upload, so renaming the folder later never moves files that are already stored.
+const ensureFolderStorageDir = async (folderKey) => {
+  const folder = await findGalleryFolderByKey(folderKey);
+  if (!folder) return null;
+  if (folder.storage_dir) return folder;
 
-  if (isImageMimeType(mimeType)) {
-    thumbnailKey = buildKey('thumbnails/gallery', originalFilename);
-    const thumbnailBuffer = await sharp(file.buffer)
-      .resize(300, 300, {
-        fit: 'cover',
-        position: sharp.strategy.entropy,
-      })
-      .webp({ quality: 80 })
-      .toBuffer();
-    await storage.upload(thumbnailKey, thumbnailBuffer, 'image/webp');
+  let desiredDir = slugify(folder.name);
+  if (folder.parent_folder_key) {
+    const parent = await ensureFolderStorageDir(folder.parent_folder_key);
+    if (parent?.storage_dir) desiredDir = `${parent.storage_dir}/${desiredDir}`;
   }
-
-  return await createGalleryItem({
-    title: title || originalFilename,
-    description: description || null,
-    author: author || null,
-    event_date: event_date || null,
-    original_filename: originalFilename,
-    mime_type: mimeType,
-    size_bytes: sizeBytes,
-    storage_key: storageKey,
-    thumbnail_key: thumbnailKey,
-    folder_id: folder_id || null,
-    checksum,
-    uploaded_by,
-  });
+  const storageDir = await assignGalleryFolderStorageDir(folder.folder_key, desiredDir);
+  return { ...folder, storage_dir: storageDir };
 };
+
+const resolveUploadTarget = async (folderKey) => {
+  if (!folderKey) return { storageDir: UNSORTED_DIR, prefix: UNSORTED_PREFIX };
+  const folder = await ensureFolderStorageDir(folderKey);
+  if (!folder) return { storageDir: UNSORTED_DIR, prefix: UNSORTED_PREFIX };
+  return { storageDir: folder.storage_dir, prefix: slugify(folder.name) };
+};
+
+// Stores files in uploads/gallery/<folder>/ named <folder>_01.jpg, <folder>_02.jpg ... continuing
+// after whatever the folder already holds. Runs one request at a time per folder so numbers are
+// never handed out twice.
+//   totalFiles / batchOffset describe the whole upload when the browser sends it in batches, so
+//   every batch of a 120-photo upload uses the same number width (holi_001 ... holi_120).
+const storeFilesInFolder = (folderKey, files, context) =>
+  withFolderLock(folderKey, async () => {
+    const { title, description, author, event_date, uploaded_by, totalFiles = files.length, batchOffset = 0 } = context;
+    const { storageDir, prefix } = await resolveUploadTarget(folderKey);
+    const state = await getFolderSequenceState(folderKey || null, `gallery/${storageDir}/`);
+    let nextNumber = Math.max(state.maxSequence, state.total) + 1;
+    const remaining = Math.max(totalFiles - batchOffset, files.length);
+    const width = sequenceWidth(nextNumber + remaining - 1);
+    const hasExists = typeof storage.exists === 'function';
+
+    const created = [];
+    for (const file of files) {
+      const extension = resolveExtension(file.originalname, file.mimetype);
+      let fileName;
+      let storageKey;
+      do {
+        fileName = buildSequenceName(prefix, nextNumber, width, extension);
+        storageKey = `gallery/${storageDir}/${fileName}`;
+        nextNumber += 1;
+      } while (hasExists && storage.exists(storageKey));
+
+      const mimeType = file.mimetype;
+      let thumbnailKey = null;
+      let thumbnailBuffer = null;
+      let dimensions = { width: null, height: null };
+      if (isImageMimeType(mimeType)) {
+        // Built before anything is written, so an unreadable image leaves no stray file behind.
+        thumbnailBuffer = await buildThumbnail(file.buffer);
+        thumbnailKey = `thumbnails/gallery/${storageDir}/${fileName.slice(0, fileName.length - extension.length)}.webp`;
+        dimensions = await readDimensions(file.buffer);
+      }
+
+      await storage.upload(storageKey, file.buffer, mimeType);
+      try {
+        if (thumbnailBuffer) await storage.upload(thumbnailKey, thumbnailBuffer, 'image/webp');
+        created.push(await createGalleryItem({
+          title: title || fileName,
+          description: description || null,
+          author: author || null,
+          event_date: event_date || null,
+          original_filename: fileName,
+          source_filename: file.originalname ? String(file.originalname).slice(0, 255) : null,
+          mime_type: mimeType,
+          size_bytes: file.size,
+          storage_key: storageKey,
+          thumbnail_key: thumbnailKey,
+          folder_id: folderKey || null,
+          checksum: calculateChecksum(file.buffer),
+          uploaded_by,
+          image_width: dimensions.width,
+          image_height: dimensions.height,
+        }));
+        // Lightbox-sized copies are made in the background; the upload response does not wait for them.
+        if (thumbnailBuffer) void warmRenditions(storageKey);
+      } catch (error) {
+        await storage.delete(storageKey).catch(() => {});
+        if (thumbnailKey) await storage.delete(thumbnailKey).catch(() => {});
+        throw error;
+      }
+    }
+    return created;
+  });
 
 const ensureFolderPathExists = async (folderKey) => {
   if (!folderKey) {
@@ -100,16 +172,33 @@ const ensureFolderPathExists = async (folderKey) => {
 
   for (const segment of segments) {
     currentKey = currentKey ? `${currentKey}/${segment}` : segment;
-    await createGalleryFolder({
+    // Only creates what is missing. Existing folders keep their name, description, date and category.
+    await ensureGalleryFolder({
       folder_key: currentKey,
       name: segment,
-      description: null,
       parent_folder_key: parentFolderKey,
     });
     parentFolderKey = currentKey;
   }
 
   return currentKey;
+};
+
+// Photos uploaded before image_width / image_height existed get their size filled in the first time
+// they are listed. Only the file header is read, so this costs a few milliseconds per photo, once.
+const fillMissingDimensions = async (items) => {
+  if ((process.env.STORAGE_PROVIDER || 'local').toLowerCase() !== 'local') return;
+  const missing = items.filter(
+    (item) => item.storage_key && isImageMimeType(item.mime_type) && (item.image_width == null || item.image_height == null)
+  );
+  await Promise.all(
+    missing.map(async (item) => {
+      const { width, height } = await readDimensions(storage.getPath(item.storage_key));
+      item.image_width = width;
+      item.image_height = height;
+      await setGalleryItemDimensions(item.id, width, height).catch(() => {});
+    })
+  );
 };
 
 const getGalleryItems = async (req, res, next) => {
@@ -131,6 +220,7 @@ const getGalleryItems = async (req, res, next) => {
       order,
     });
 
+    await fillMissingDimensions(items);
     res.json({ items: items.map(withUploaderName), totalCount, page: resolvedPage, pageSize: resolvedPageSize });
   } catch (error) {
     next(error);
@@ -143,7 +233,7 @@ const getGalleryItemById = async (req, res, next) => {
     if (!item) {
       return res.status(404).json({ message: 'Gallery item not found.' });
     }
-    res.json(withUploaderName(await findGalleryItemById(item.id)));
+    res.json(withUploaderName(item));
   } catch (error) {
     next(error);
   }
@@ -243,7 +333,13 @@ const uploadGalleryItem = async (req, res, next) => {
       await ensureFolderPathExists(folder_id);
     }
 
-    const item = await processUploadFile(file, folder_id, title, description, author, null, req.user?.id || null);
+    const [item] = await storeFilesInFolder(folder_id || null, [file], {
+      title,
+      description,
+      author,
+      event_date: null,
+      uploaded_by: req.user?.id || null,
+    });
     res.status(201).json(withUploaderName(await findGalleryItemById(item.id)));
   } catch (error) {
     next(error);
@@ -267,19 +363,39 @@ const uploadMultipleGalleryItems = async (req, res, next) => {
       await ensureFolderPathExists(folder_id);
     }
 
-    const uploadedItems = [];
-    for (let index = 0; index < files.length; index += 1) {
-      const file = files[index];
-      const relativePath = relativePaths[index] || file.name;
+    // Whole-upload size and this batch's position, sent by the browser when it uploads 100+ photos
+    // in several requests. Optional: a single request just describes itself.
+    const totalFiles = Math.max(files.length, parseInt(req.body.total_files, 10) || files.length);
+    const batchOffset = Math.max(0, parseInt(req.body.batch_offset, 10) || 0);
+
+    // Group by destination folder (normally one), keeping a natural filename order inside it so
+    // camera sequences (IMG_2, IMG_10) are numbered in the order they were taken.
+    const groups = new Map();
+    files.forEach((file, index) => {
+      const relativePath = relativePaths[index] || file.name || '';
       const inferredFolderId =
         folder_id || (relativePath.includes('/') ? relativePath.substring(0, relativePath.lastIndexOf('/')) : null);
+      const groupKey = inferredFolderId || '';
+      if (!groups.has(groupKey)) groups.set(groupKey, []);
+      groups.get(groupKey).push(file);
+    });
 
-      if (inferredFolderId) {
-        await ensureFolderPathExists(inferredFolderId);
+    const uploadedItems = [];
+    for (const [groupKey, groupFiles] of groups) {
+      if (groupKey) await ensureFolderPathExists(groupKey);
+      groupFiles.sort((a, b) => naturalCompare(a.originalname, b.originalname));
+      const created = await storeFilesInFolder(groupKey || null, groupFiles, {
+        title,
+        description,
+        author,
+        event_date: null,
+        uploaded_by: req.user?.id || null,
+        totalFiles,
+        batchOffset,
+      });
+      for (const item of created) {
+        uploadedItems.push(withUploaderName(await findGalleryItemById(item.id)));
       }
-
-      const item = await processUploadFile(file, inferredFolderId, title, description, author, null, req.user?.id || null);
-      uploadedItems.push(withUploaderName(await findGalleryItemById(item.id)));
     }
 
     res.status(201).json({ count: uploadedItems.length, items: uploadedItems });
@@ -417,14 +533,50 @@ const getGalleryFolders = async (req, res, next) => {
   }
 };
 
-const renameGalleryFolderHandler = async (req, res, next) => {
+const FOLDER_NAME_PATTERN = /[\\/:*?"<>|]/;
+
+// PATCH /gallery/folders/:folderKey - edit any of: name, category, event_date, description.
+// Send only what changed; a body with just { name } behaves exactly like the old rename.
+const updateGalleryFolderHandler = async (req, res, next) => {
   try {
     const folderKey = String(req.params.folderKey || '').trim();
-    const name = String(req.body?.name || '').trim();
-    if (!folderKey || !name || /[\\/:*?"<>|]/.test(name)) {
-      return res.status(400).json({ message: 'A valid folder name is required.' });
+    const body = req.body || {};
+    const changes = {};
+
+    if (body.name !== undefined) {
+      const name = String(body.name || '').trim();
+      if (!name || name.length > 100 || FOLDER_NAME_PATTERN.test(name)) {
+        return res.status(400).json({ message: 'A valid folder name is required.' });
+      }
+      changes.name = name;
     }
-    const folder = await renameGalleryFolder(folderKey, name);
+    if (body.event_date !== undefined) {
+      const eventDate = String(body.event_date || '').trim();
+      if (!isValidEventDate(eventDate)) {
+        return res.status(400).json({ message: 'A valid event date is required.' });
+      }
+      changes.event_date = eventDate;
+    }
+    if (body.category !== undefined) {
+      const category = String(body.category || '').trim();
+      if (!category || category.length > 100) {
+        return res.status(400).json({ message: 'A valid event category is required.' });
+      }
+      changes.category = category;
+    }
+    if (body.description !== undefined) {
+      const description = String(body.description || '').trim();
+      if (description.length > 1000) {
+        return res.status(400).json({ message: 'Description must be at most 1000 characters.' });
+      }
+      changes.description = description || null;
+    }
+
+    if (!folderKey || !Object.keys(changes).length) {
+      return res.status(400).json({ message: 'At least one folder detail is required.' });
+    }
+
+    const folder = await updateGalleryFolder(folderKey, changes);
     if (!folder) return res.status(404).json({ message: 'Folder not found.' });
     res.json(folder);
   } catch (error) {
@@ -439,9 +591,15 @@ const deleteGalleryFolderHandler = async (req, res, next) => {
     for (const item of folderItems.items || []) {
       if (item.storage_key) await storage.delete(item.storage_key);
       if (item.thumbnail_key) await storage.delete(item.thumbnail_key);
+      if (item.storage_key) await removeRenditions(item.storage_key);
     }
+    const folderRecord = await findGalleryFolderByKey(folderKey);
     const deleted = await deleteGalleryFolder(folderKey);
     if (!deleted) return res.status(404).json({ message: 'Folder not found.' });
+    if (folderRecord?.storage_dir && typeof storage.removeDirIfEmpty === 'function') {
+      await storage.removeDirIfEmpty(`gallery/${folderRecord.storage_dir}`);
+      await storage.removeDirIfEmpty(`thumbnails/gallery/${folderRecord.storage_dir}`);
+    }
     res.json({ message: 'Folder deleted successfully.' });
   } catch (error) {
     next(error);
@@ -457,6 +615,7 @@ const deleteGalleryItem = async (req, res, next) => {
 
     if (item.storage_key) {
       await storage.delete(item.storage_key);
+      await removeRenditions(item.storage_key);
     }
     if (item.thumbnail_key) {
       await storage.delete(item.thumbnail_key);
@@ -489,6 +648,7 @@ const deleteGalleryItems = async (req, res, next) => {
 
       if (item.storage_key) {
         await storage.delete(item.storage_key);
+        await removeRenditions(item.storage_key);
       }
       if (item.thumbnail_key) {
         await storage.delete(item.thumbnail_key);
@@ -514,7 +674,8 @@ module.exports = {
   updateGalleryFolderEventDateHandler,
   updateGalleryFolderMetadataHandler,
   createGalleryFolderHandler,
-  renameGalleryFolderHandler,
+  renameGalleryFolderHandler: updateGalleryFolderHandler,
+  updateGalleryFolderHandler,
   deleteGalleryFolderHandler,
   uploadMultipleGalleryItems,
   getGalleryItemById,

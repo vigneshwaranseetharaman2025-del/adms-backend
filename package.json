@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
+    "gallery:warm": "node scripts/warmGalleryRenditions.js",
     "test:campaign:unit": "node --test tests/campaign/smtpErrors.test.js",
     "test:campaign": "node --test --test-concurrency=1 tests/campaign/smtpErrors.test.js tests/campaign/sending.test.js",
     "test:rbac": "node --test --test-concurrency=1 tests/rbac/rbac.test.js"

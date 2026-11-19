@@ -74,17 +74,24 @@ const findConversationsForUser = async (userId) => {
         lm.status AS last_message_status,
         lm.deleted_at AS last_message_deleted_at,
         lm.created_at AS last_message_at,
+        lm.duration_ms AS last_message_duration_ms,
+        lm.metadata AS last_message_metadata,
+        me.is_favorite,
+        me.folder_id,
+        me.is_pinned,
+        me.pinned_at,
         COALESCE(unread.unread_count, 0) AS unread_count
      FROM conversation_participants me
      JOIN conversations c ON c.id = me.conversation_id AND c.type = 'direct'
      LEFT JOIN conversation_participants op ON op.conversation_id = c.id AND op.user_id != me.user_id
      LEFT JOIN users other ON other.id = op.user_id
      LEFT JOIN LATERAL (
-        SELECT id, content, message_type, sender_id, status, deleted_at, created_at
+        SELECT m.id, m.content, m.message_type, m.sender_id, m.status, m.deleted_at, m.created_at, m.duration_ms,
+               m.metadata
         FROM messages m
         WHERE m.conversation_id = c.id
           AND m.created_at > COALESCE(me.cleared_before, '-infinity'::timestamp)
-        ORDER BY m.created_at DESC
+        ORDER BY m.created_at DESC, m.id DESC
         LIMIT 1
      ) lm ON true
      LEFT JOIN LATERAL (
@@ -120,15 +127,22 @@ const findConversationsForUser = async (userId) => {
         lm.status AS last_message_status,
         lm.deleted_at AS last_message_deleted_at,
         lm.created_at AS last_message_at,
+        lm.duration_ms AS last_message_duration_ms,
+        lm.metadata AS last_message_metadata,
+        me.is_favorite,
+        me.folder_id,
+        me.is_pinned,
+        me.pinned_at,
         COALESCE(unread.unread_count, 0) AS unread_count
      FROM conversation_participants me
      JOIN conversations c ON c.id = me.conversation_id AND c.type = 'group'
      LEFT JOIN LATERAL (
-        SELECT id, content, message_type, sender_id, status, deleted_at, created_at
+        SELECT m.id, m.content, m.message_type, m.sender_id, m.status, m.deleted_at, m.created_at, m.duration_ms,
+               m.metadata
         FROM messages m
         WHERE m.conversation_id = c.id
           AND m.created_at > COALESCE(me.cleared_before, '-infinity'::timestamp)
-        ORDER BY m.created_at DESC
+        ORDER BY m.created_at DESC, m.id DESC
         LIMIT 1
      ) lm ON true
      LEFT JOIN LATERAL (
@@ -143,10 +157,52 @@ const findConversationsForUser = async (userId) => {
     [userId]
   );
 
-  return [...directResult.rows, ...groupResult.rows].sort((a, b) => {
+  // "Message yourself": listed even before the first note, with the person as the "other user".
+  const selfResult = await pool.query(
+    `SELECT
+        c.id AS conversation_id,
+        c.type,
+        c.name,
+        me.cleared_before,
+        u.id AS other_user_id,
+        u.username AS other_username,
+        u.full_name AS other_full_name,
+        u.profile_photo_url AS other_profile_photo_url,
+        u.last_seen AS other_last_seen,
+        NULL::int AS member_count,
+        lm.id AS last_message_id,
+        lm.content AS last_message_content,
+        lm.message_type AS last_message_type,
+        lm.sender_id AS last_message_sender_id,
+        lm.status AS last_message_status,
+        lm.deleted_at AS last_message_deleted_at,
+        lm.created_at AS last_message_at,
+        lm.duration_ms AS last_message_duration_ms,
+        lm.metadata AS last_message_metadata,
+        me.is_favorite,
+        me.folder_id,
+        me.is_pinned,
+        me.pinned_at,
+        0 AS unread_count
+     FROM conversation_participants me
+     JOIN conversations c ON c.id = me.conversation_id AND c.type = 'self'
+     JOIN users u ON u.id = me.user_id
+     LEFT JOIN LATERAL (
+        SELECT m.id, m.content, m.message_type, m.sender_id, m.status, m.deleted_at, m.created_at, m.duration_ms, m.metadata
+        FROM messages m
+        WHERE m.conversation_id = c.id
+          AND m.created_at > COALESCE(me.cleared_before, '-infinity'::timestamp)
+        ORDER BY m.created_at DESC, m.id DESC
+        LIMIT 1
+     ) lm ON true
+     WHERE me.user_id = $1`,
+    [userId]
+  );
+
+  return [...directResult.rows, ...groupResult.rows, ...selfResult.rows].sort((a, b) => {
     const at = a.last_message_at ? new Date(a.last_message_at).getTime() : 0;
     const bt = b.last_message_at ? new Date(b.last_message_at).getTime() : 0;
-    return bt - at;
+    return bt - at || (b.last_message_id || 0) - (a.last_message_id || 0);
   });
 };
 
@@ -180,6 +236,61 @@ const isParticipant = async (conversationId, userId) => {
     [conversationId, userId]
   );
   return result.rows.length > 0;
+};
+
+// "Message yourself": the person's own conversation (created on first use, one per user).
+const getOrCreateSelfConversation = async (userId) => {
+  const existing = await pool.query(`SELECT * FROM conversations WHERE type = 'self' AND created_by = $1`, [userId]);
+  if (existing.rows[0]) {
+    await addParticipant(existing.rows[0].id, userId);
+    return existing.rows[0];
+  }
+  try {
+    const conversation = await createConversation({ type: 'self', name: null, created_by: userId });
+    await addParticipant(conversation.id, userId);
+    return conversation;
+  } catch (error) {
+    if (error.code !== '23505') throw error; // created at the same moment by another tab
+    const again = await pool.query(`SELECT * FROM conversations WHERE type = 'self' AND created_by = $1`, [userId]);
+    return again.rows[0];
+  }
+};
+
+const setConversationPinned = async (conversationId, userId, pinned) => {
+  const result = await pool.query(
+    `UPDATE conversation_participants SET is_pinned = $3, pinned_at = CASE WHEN $3 THEN NOW() ELSE NULL END
+     WHERE conversation_id = $1 AND user_id = $2 RETURNING conversation_id, is_pinned, pinned_at`,
+    [conversationId, userId, Boolean(pinned)]
+  );
+  return result.rows[0] || null;
+};
+
+// ---------- Pinned messages (per user) ----------
+
+const pinMessage = async (userId, message) => {
+  await pool.query(
+    `INSERT INTO message_pins (user_id, message_id, conversation_id) VALUES ($1, $2, $3)
+     ON CONFLICT (user_id, message_id) DO NOTHING`,
+    [userId, message.id, message.conversation_id]
+  );
+};
+
+const unpinMessage = async (userId, messageId) => {
+  await pool.query('DELETE FROM message_pins WHERE user_id = $1 AND message_id = $2', [userId, messageId]);
+};
+
+// This person's pinned messages in one conversation, newest pin first (deleted messages drop out).
+const listPinnedMessages = async (userId, conversationId) => {
+  const result = await pool.query(
+    `SELECT m.*, mp.pinned_at, u.full_name AS sender_full_name, u.username AS sender_username
+       FROM message_pins mp
+       JOIN messages m ON m.id = mp.message_id AND m.deleted_at IS NULL
+       LEFT JOIN users u ON u.id = m.sender_id
+      WHERE mp.user_id = $1 AND mp.conversation_id = $2
+      ORDER BY mp.pinned_at DESC`,
+    [userId, conversationId]
+  );
+  return result.rows;
 };
 
 // ---------- Groups ----------
@@ -290,14 +401,19 @@ const createMessage = async ({
   original_filename = null,
   mime_type = null,
   size_bytes = null,
-}) => {
-  const result = await pool.query(
+  duration_ms = null,
+  call_id = null,
+  metadata = null,
+  forwarded = null,
+  status = 'sent',
+}, db = pool) => {
+  const result = await db.query(
     `INSERT INTO messages (
         conversation_id, sender_id, content, message_type,
-        storage_key, thumbnail_key, original_filename, mime_type, size_bytes, status
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'sent')
+        storage_key, thumbnail_key, original_filename, mime_type, size_bytes, status, duration_ms, call_id, metadata, forwarded
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
      RETURNING *`,
-    [conversation_id, sender_id, content, message_type, storage_key, thumbnail_key, original_filename, mime_type, size_bytes]
+    [conversation_id, sender_id, content, message_type, storage_key, thumbnail_key, original_filename, mime_type, size_bytes, status, duration_ms, call_id, metadata ? JSON.stringify(metadata) : null, forwarded ? JSON.stringify(forwarded) : null]
   );
   return result.rows[0];
 };
@@ -321,19 +437,23 @@ const findMessages = async ({ conversationId, userId, beforeId = null, pageSize 
 
   if (beforeId) {
     params.push(beforeId);
-    cursorClause = `AND m.created_at < (SELECT created_at FROM messages WHERE id = $${params.length})`;
+    // (created_at, id) so messages sent in the same instant are never skipped or repeated between pages.
+    cursorClause = `AND (m.created_at, m.id) < (SELECT created_at, id FROM messages WHERE id = $${params.length})`;
   }
   if (clearedBefore) {
     params.push(clearedBefore);
     clearedClause = `AND m.created_at > $${params.length}`;
   }
 
+  // pinned: whether *this* person pinned the message (pins are per user).
+  params.push(userId);
   const result = await pool.query(
-    `SELECT * FROM messages m
+    `SELECT m.*, (mp.message_id IS NOT NULL) AS pinned FROM messages m
+     LEFT JOIN message_pins mp ON mp.message_id = m.id AND mp.user_id = $${params.length}
      WHERE m.conversation_id = $1
      ${cursorClause}
      ${clearedClause}
-     ORDER BY m.created_at DESC
+     ORDER BY m.created_at DESC, m.id DESC
      LIMIT $2`,
     params
   );
@@ -433,6 +553,88 @@ const markConversationRead = async (conversationId, readerUserId) => {
   return result.rows.map((row) => row.id);
 };
 
+// ---------- Sidebar: Favorites and custom sections (per user) ----------
+
+const listFolders = async (userId) => {
+  const result = await pool.query(
+    'SELECT id, name, position FROM chat_folders WHERE user_id = $1 ORDER BY position, id',
+    [userId]
+  );
+  return result.rows;
+};
+
+const createFolder = async (userId, name) => {
+  const result = await pool.query(
+    `INSERT INTO chat_folders (user_id, name, position)
+     VALUES ($1, $2, COALESCE((SELECT MAX(position) + 1 FROM chat_folders WHERE user_id = $1), 0))
+     RETURNING id, name, position`,
+    [userId, name]
+  );
+  return result.rows[0];
+};
+
+const renameFolder = async (userId, folderId, name) => {
+  const result = await pool.query(
+    'UPDATE chat_folders SET name = $3 WHERE id = $2 AND user_id = $1 RETURNING id, name, position',
+    [userId, folderId, name]
+  );
+  return result.rows[0] || null;
+};
+
+// Deleting a section moves its chats back to Recent / Groups (folder_id is set to NULL by the FK).
+const deleteFolder = async (userId, folderId) => {
+  const result = await pool.query('DELETE FROM chat_folders WHERE id = $2 AND user_id = $1', [userId, folderId]);
+  return result.rowCount > 0;
+};
+
+const folderBelongsToUser = async (userId, folderId) => {
+  const result = await pool.query('SELECT 1 FROM chat_folders WHERE id = $2 AND user_id = $1', [userId, folderId]);
+  return result.rows.length > 0;
+};
+
+const setConversationFolder = async (conversationId, userId, folderId) => {
+  const result = await pool.query(
+    `UPDATE conversation_participants SET folder_id = $3
+     WHERE conversation_id = $1 AND user_id = $2 RETURNING conversation_id, folder_id, is_favorite`,
+    [conversationId, userId, folderId]
+  );
+  return result.rows[0] || null;
+};
+
+const setConversationFavorite = async (conversationId, userId, favorite) => {
+  const result = await pool.query(
+    `UPDATE conversation_participants SET is_favorite = $3
+     WHERE conversation_id = $1 AND user_id = $2 RETURNING conversation_id, folder_id, is_favorite`,
+    [conversationId, userId, favorite]
+  );
+  return result.rows[0] || null;
+};
+
+// May this person open this stored file? Only when it belongs to a (not deleted) message in a
+// conversation they are part of — forwarded copies count, a guessed or old key does not.
+const canAccessMedia = async (userId, key) => {
+  const result = await pool.query(
+    `SELECT 1 FROM messages m
+       JOIN conversation_participants cp ON cp.conversation_id = m.conversation_id AND cp.user_id = $1
+      WHERE (m.storage_key = $2 OR m.thumbnail_key = $2) AND m.deleted_at IS NULL
+      LIMIT 1`,
+    [userId, key]
+  );
+  return result.rows.length > 0;
+};
+
+// Profile card in chat: groups both people are in.
+const findCommonGroups = async (userIdA, userIdB) => {
+  const result = await pool.query(
+    `SELECT c.id, c.name FROM conversations c
+       JOIN conversation_participants a ON a.conversation_id = c.id AND a.user_id = $1
+       JOIN conversation_participants b ON b.conversation_id = c.id AND b.user_id = $2
+      WHERE c.type = 'group' ORDER BY c.name`,
+    [userIdA, userIdB]
+  );
+  return result.rows;
+};
+
 // ---------- Presence ----------
 
 const setUserLastSeen = async (userId) => {
@@ -445,6 +647,21 @@ const getUserLastSeen = async (userId) => {
 };
 
 module.exports = {
+  getOrCreateSelfConversation,
+  setConversationPinned,
+  pinMessage,
+  unpinMessage,
+  listPinnedMessages,
+  canAccessMedia,
+  findCommonGroups,
+  findDirectConversation,
+  listFolders,
+  createFolder,
+  renameFolder,
+  deleteFolder,
+  folderBelongsToUser,
+  setConversationFolder,
+  setConversationFavorite,
   markMessageNotified,
   isDirectWithDeletedUser,
   getOrCreateDirectConversation,

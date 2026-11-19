@@ -1,6 +1,8 @@
 const chatModel = require('../models/chatModel');
 const callModel = require('../models/callModel');
-const { postMessage, markRead, ChatError, displayName } = require('../services/chat/messaging');
+const { postMessage, markRead, ChatError, displayName, forwardMessages, isOwnPendingUpload } = require('../services/chat/messaging');
+const { mayAttachStorageKey } = require('../controllers/chatShareController');
+const calls = require('../services/chat/calls');
 const push = require('../services/push');
 
 // In-memory presence registry: userId -> Set of socket ids (a user can have
@@ -13,22 +15,9 @@ const callRoom = (callId) => `call:${callId}`;
 
 const isUserOnline = (userId) => onlineUsers.has(String(userId));
 
-// Serializes a `calls` row into the shape the client's call-history list
-// and in-call UI expect.
-const serializeCall = (call) => ({
-  callId: call.id,
-  conversationId: call.conversation_id,
-  callerId: call.caller_id,
-  callType: call.call_type,
-  isGroup: call.is_group,
-  status: call.status,
-  startedAt: call.started_at,
-  answeredAt: call.answered_at,
-  endedAt: call.ended_at,
-  durationSeconds: call.duration_seconds,
-});
-
 const registerChatSocket = (io) => {
+  calls.init(io);
+
   // Lets REST controllers (group participant add/remove/admin changes)
   // push a live update to everyone currently in that conversation, the
   // same way socket-originated changes do.
@@ -41,7 +30,7 @@ const registerChatSocket = (io) => {
     }
   };
 
-  io.on('connection', async (socket) => {
+  io.on('connection', (socket) => {
     const userId = String(socket.user.id);
 
     // --- presence: mark online, join a personal room for direct addressing ---
@@ -65,12 +54,13 @@ const registerChatSocket = (io) => {
 
     // Tell this client who else is currently online, so it can render
     // presence dots immediately instead of waiting for individual updates.
-    socket.emit('presence:online-list', { userIds: Array.from(onlineUsers.keys()).map(Number) });
+    socket.emit('presence:online-list', { userIds: Array.from(onlineUsers.keys()).map(Number), busyUserIds: calls.busyUserIds() });
 
-    // Anything sent to this user while they were offline flips 'sent' -> 'delivered'
-    // now that they're back; notify each original sender so their ticks update.
-    try {
-      const nowDelivered = await chatModel.markAllPendingDeliveredForUser(socket.user.id);
+    // Anything sent to this user while they were offline flips 'sent' -> 'delivered' now that
+    // they're back; notify each original sender so their ticks update. Not awaited: every listener
+    // below must be registered before this handler yields, or events a client sends right after
+    // connecting (e.g. 'call:rejoin' after a network drop) would be lost.
+    chatModel.markAllPendingDeliveredForUser(socket.user.id).then((nowDelivered) => {
       nowDelivered.forEach((row) => {
         io.to(userRoom(row.sender_id)).emit('message:status', {
           messageId: row.id,
@@ -78,9 +68,7 @@ const registerChatSocket = (io) => {
           status: 'delivered',
         });
       });
-    } catch (err) {
-      console.error('Failed to flush pending deliveries on connect:', err);
-    }
+    }).catch((err) => console.error('Failed to flush pending deliveries on connect:', err));
 
     // --- typing indicators (ephemeral — never persisted) ---
     socket.on('typing:start', ({ conversationId, toUserId }) => {
@@ -120,11 +108,23 @@ const registerChatSocket = (io) => {
           originalFilename = null,
           mimeType = null,
           sizeBytes = null,
+          durationMs = null,
         } = data || {};
 
+        // An attachment must be a file this person just uploaded, or one they are allowed to use
+        // (a document / photo they can open, a file from their own chats) — never a guessed key,
+        // which would otherwise give the recipients (and them) access to someone else's file.
+        if (storageKey && !isOwnPendingUpload(storageKey, socket.user.id) && !(await mayAttachStorageKey(storageKey, socket.user))) {
+          if (typeof ack === 'function') ack({ error: 'This file is not available to you. Upload it again.' });
+          return;
+        }
+        const safeThumbnailKey = thumbnailKey && (isOwnPendingUpload(thumbnailKey, socket.user.id) || thumbnailKey === storageKey || (await mayAttachStorageKey(thumbnailKey, socket.user)))
+          ? thumbnailKey
+          : null;
+
         const payload = await postMessage(io, {
-          conversationId, senderId: socket.user.id, content, messageType, storageKey, thumbnailKey,
-          originalFilename, mimeType, sizeBytes, tempId,
+          conversationId, senderId: socket.user.id, content, messageType, storageKey, thumbnailKey: safeThumbnailKey,
+          originalFilename, mimeType, sizeBytes, tempId, durationMs,
         });
 
         if (typeof ack === 'function') ack({ message: payload });
@@ -135,6 +135,24 @@ const registerChatSocket = (io) => {
         }
         console.error('message:send failed:', err);
         if (typeof ack === 'function') ack({ error: 'Failed to send message.' });
+      }
+    });
+
+    // --- forward (WhatsApp style): { messageIds, conversationIds, userIds } ---
+    socket.on('message:forward', async (data, ack) => {
+      const reply = typeof ack === 'function' ? ack : () => {};
+      try {
+        const result = await forwardMessages(io, {
+          userId: socket.user.id,
+          messageIds: data?.messageIds,
+          conversationIds: data?.conversationIds,
+          userIds: data?.userIds,
+        });
+        reply(result);
+      } catch (err) {
+        if (err instanceof ChatError) { reply({ error: err.message }); return; }
+        console.error('message:forward failed:', err);
+        reply({ error: 'The messages could not be forwarded.' });
       }
     });
 
@@ -181,40 +199,44 @@ const registerChatSocket = (io) => {
       }
     });
 
-    // ==================== 1:1 CALLS ====================
-    // Server relays SDP/ICE only; media itself is peer-to-peer. Every call
-    // is also persisted (calls/call_participants) so it shows up correctly
-    // in each side's call history with the right status and duration.
+    // ==================== CALLS ====================
+    // The server relays SDP/ICE (media is peer-to-peer) and owns the call's lifecycle (see
+    // services/chat/calls.js): who is on it, when it ends for everyone, the call entry in the chat.
+    // A call is NOT tied to the chat that is open on screen: switching chats or pages never ends it.
 
+    const ackOf = (ack) => (typeof ack === 'function' ? ack : () => {});
+
+    // ---------- one-to-one ----------
     socket.on('call:offer', async ({ toUserId, sdp, callType, conversationId }, ack) => {
-      // Signaling (ringing the callee) and call-history persistence are two
-      // separate concerns. Previously the DB write was awaited BEFORE the
-      // offer was relayed, both inside one try/catch — so any DB error
-      // (a schema drift issue, a transient connection hiccup, anything)
-      // jumped straight to the catch block and the offer was silently
-      // never sent. That was the actual cause of "the callee never
-      // receives the call": not a signaling bug, a DB-write-blocks-relay
-      // bug. Persistence is now best-effort and can never prevent the
-      // relay below from happening.
-      if (!isUserOnline(toUserId)) {
-        socket.emit('call:unavailable', { toUserId });
-        if (typeof ack === 'function') ack({ error: 'unavailable' });
-        // Log the missed call in the background — failure here must not
-        // affect the response already sent to the caller above.
-        (async () => {
-          try {
-            const call = await callModel.createCall({
-              conversationId,
-              callerId: socket.user.id,
-              calleeIds: [toUserId],
-              callType,
-              isGroup: false,
-            });
-            await callModel.finalizeCall(call.id); // never answered -> 'missed'
-          } catch (err) {
-            console.error('Failed to persist missed-call record (call still correctly reported unavailable):', err);
-          }
-          // The callee has no ADMS tab open: tell their devices about the missed call.
+      const reply = ackOf(ack);
+      // Signaling and history are separate: a history (database) problem must never stop the
+      // callee from ringing.
+      try {
+        const allowed = await chatModel.isParticipant(conversationId, socket.user.id)
+          && await chatModel.isParticipant(conversationId, toUserId);
+        if (!allowed) { reply({ error: 'You can only call people in this conversation.' }); return; }
+      } catch (err) {
+        console.error('call:offer permission check failed:', err);
+      }
+
+      const offline = !isUserOnline(toUserId);
+      const busy = !offline && calls.isBusy(toUserId);
+      let call = null;
+      try {
+        call = await callModel.createCall({ conversationId, callerId: socket.user.id, calleeIds: [toUserId], callType, isGroup: false });
+      } catch (err) {
+        console.error('call:offer persistence failed (relaying the offer anyway):', err);
+      }
+
+      if (offline || busy) {
+        socket.emit(offline ? 'call:unavailable' : 'call:busy', { toUserId });
+        reply({ error: offline ? 'unavailable' : 'busy', callId: call?.id ?? null });
+        if (call) {
+          calls.ensureLive(call);
+          await calls.endCall(call.id, { cause: offline ? 'unavailable' : 'busy' });
+        }
+        if (offline) {
+          // The callee has no ADMS open: tell their devices about the missed call.
           try {
             const { rows: [caller] } = await require('../config/db').query('SELECT username, full_name FROM users WHERE id = $1', [socket.user.id]);
             await push.sendToUsers([toUserId], {
@@ -229,24 +251,14 @@ const registerChatSocket = (io) => {
           } catch (err) {
             console.error('[push] missed-call notification failed:', err.message);
           }
-        })();
+        }
         return;
       }
 
-      let call = null;
-      try {
-        call = await callModel.createCall({
-          conversationId,
-          callerId: socket.user.id,
-          calleeIds: [toUserId],
-          callType,
-          isGroup: false,
-        });
-      } catch (err) {
-        // Persistence failed — still ring the callee. A call that connects
-        // but doesn't show up in history is far better than a call that
-        // silently never rings at all.
-        console.error('call:offer persistence failed (relaying the offer anyway):', err);
+      if (call) {
+        calls.addMember(call, socket.user.id, socket.id);
+        // Nobody answered within 45 s: missed, for both sides.
+        calls.startRingTimer(call, toUserId, () => calls.endCall(call.id, { cause: 'no-answer' }));
       }
 
       io.to(userRoom(toUserId)).emit('call:offer', {
@@ -256,27 +268,25 @@ const registerChatSocket = (io) => {
         conversationId,
         callId: call?.id ?? null,
       });
-      if (typeof ack === 'function') ack({ callId: call?.id ?? null });
+      reply({ callId: call?.id ?? null });
     });
 
     socket.on('call:answer', async ({ toUserId, sdp, callId }) => {
-      io.to(userRoom(toUserId)).emit('call:answer', { fromUserId: socket.user.id, sdp });
-      if (callId) {
-        try {
-          const call = await callModel.markParticipantJoined(callId, socket.user.id);
-          const participantIds = await chatModel.findParticipantIds(call.conversation_id);
-          participantIds.forEach((id) => io.to(userRoom(id)).emit('call:state', serializeCall(call)));
-        } catch (err) {
-          console.error('call:answer persistence failed:', err);
-        }
+      io.to(userRoom(toUserId)).emit('call:answer', { fromUserId: socket.user.id, sdp, callId });
+      if (!callId) return;
+      try {
+        if (!(await callModel.isCallParticipant(callId, socket.user.id))) return;
+        const call = await callModel.markParticipantJoined(callId, socket.user.id);
+        calls.addMember(call, socket.user.id, socket.id);
+        await calls.emitCallState(call);
+        await calls.broadcastParticipants(callId);
+      } catch (err) {
+        console.error('call:answer persistence failed:', err);
       }
     });
 
-    // Mid-call renegotiation — used when video (camera or screen share) is
-    // added to a call that started audio-only. Same offer/answer dance as
-    // call:offer/call:answer above, just on an already-connected peer
-    // connection instead of establishing a brand new one, so it doesn't go
-    // through the isUserOnline "unavailable" check (the call is already live).
+    // Mid-call renegotiation (camera / screen share added to an audio call, or an ICE restart after
+    // the connection dropped). Same offer/answer exchange on the existing connection.
     socket.on('call:renegotiate-offer', ({ toUserId, sdp }) => {
       io.to(userRoom(toUserId)).emit('call:renegotiate-offer', { fromUserId: socket.user.id, sdp });
     });
@@ -290,52 +300,150 @@ const registerChatSocket = (io) => {
     });
 
     socket.on('call:reject', async ({ toUserId, callId }) => {
-      io.to(userRoom(toUserId)).emit('call:rejected', { fromUserId: socket.user.id });
-      if (callId) {
-        try {
-          await callModel.markParticipantRejected(callId, socket.user.id);
-          const call = await callModel.finalizeCall(callId, { reason: 'rejected' });
-          if (call) {
-            const participantIds = await chatModel.findParticipantIds(call.conversation_id);
-            participantIds.forEach((id) => io.to(userRoom(id)).emit('call:state', serializeCall(call)));
-          }
-        } catch (err) {
-          console.error('call:reject persistence failed:', err);
-        }
-      }
-    });
-
-    socket.on('call:end', async ({ toUserId, callId }) => {
-      io.to(userRoom(toUserId)).emit('call:ended', { fromUserId: socket.user.id });
-      if (callId) {
-        try {
-          const call = await callModel.finalizeCall(callId);
-          if (call) {
-            const participantIds = await chatModel.findParticipantIds(call.conversation_id);
-            participantIds.forEach((id) => io.to(userRoom(id)).emit('call:state', serializeCall(call)));
-          }
-        } catch (err) {
-          console.error('call:end persistence failed:', err);
-        }
-      }
-    });
-
-    // ==================== GROUP CALLS ====================
-    // Mesh topology: every participant opens a direct RTCPeerConnection to
-    // every other participant. Fine for small/medium groups (a handful of
-    // people); a large call would need an SFU, which is out of scope here.
-    // The server's job is just: track who's in the call room, relay
-    // per-peer SDP/ICE, and persist start/join/leave/end.
-
-    // Starts (or joins, if one is already ringing/ongoing) a group call for
-    // a group conversation and rings every other member.
-    socket.on('group-call:start', async ({ conversationId, callType }, ack) => {
+      io.to(userRoom(toUserId)).emit('call:rejected', { fromUserId: socket.user.id, callId });
+      if (!callId) return;
       try {
-        const allowed = await chatModel.isParticipant(conversationId, socket.user.id);
-        if (!allowed) {
-          if (typeof ack === 'function') ack({ error: 'Not a participant of this conversation.' });
+        if (!(await callModel.isCallParticipant(callId, socket.user.id))) return;
+        await callModel.markParticipantRejected(callId, socket.user.id);
+        calls.clearRingTimer(callId, socket.user.id);
+        await calls.endCall(callId, { reason: 'rejected', endedBy: socket.user.id, cause: 'declined' });
+      } catch (err) {
+        console.error('call:reject persistence failed:', err);
+      }
+    });
+
+    // End for both (1:1). reason 'failed' = the connection could not be set up.
+    socket.on('call:end', async ({ toUserId, callId, reason }) => {
+      if (toUserId) io.to(userRoom(toUserId)).emit('call:ended', { fromUserId: socket.user.id, callId: callId ?? null, reason: reason === 'failed' ? 'failed' : 'ended' });
+      if (!callId) return;
+      try {
+        if (!(await callModel.isCallParticipant(callId, socket.user.id))) return;
+        const live = calls.getLive(callId);
+        if (live?.isGroup) { await calls.removeMember(callId, socket.user.id, { cause: 'left' }); return; }
+        if (!live) calls.ensureLive((await callModel.getCallById(callId)) || { id: callId });
+        await calls.endCall(callId, { reason: reason === 'failed' ? 'failed' : undefined, endedBy: socket.user.id, cause: reason === 'failed' ? 'failed' : 'ended' });
+      } catch (err) {
+        console.error('call:end persistence failed:', err);
+      }
+    });
+
+    // Every 15 s from each client on a call (1:1 or group). A member whose heartbeats stop is removed.
+    socket.on('call:heartbeat', ({ callId }, ack) => {
+      const known = callId ? calls.heartbeat(callId, socket.user.id, socket.id) : false;
+      ackOf(ack)({ ok: known });
+    });
+
+    // After a reconnect (network blip, server restart) the client says which call it is still on.
+    socket.on('call:rejoin', async ({ callId }, ack) => {
+      const reply = ackOf(ack);
+      try {
+        const call = callId ? await callModel.getCallById(callId) : null;
+        if (!call || !['ringing', 'ongoing'].includes(call.status) || !(await callModel.isCallParticipant(callId, socket.user.id))) {
+          reply({ ended: true, status: call?.status || null, endReason: call?.end_reason || null });
           return;
         }
+        calls.addMember(call, socket.user.id, socket.id);
+        if (call.is_group) socket.join(callRoom(callId));
+        calls.heartbeat(callId, socket.user.id, socket.id);
+        reply({ ok: true, isGroup: call.is_group });
+      } catch (err) {
+        console.error('call:rejoin failed:', err);
+        reply({ error: 'Could not reconnect to the call.' });
+      }
+    });
+
+    // ---------- Add people (conference) ----------
+    // Anyone on the call can invite more people. A one-to-one call becomes a group call: both
+    // people move onto the group (mesh) connection with the same call id, the call keeps going.
+    socket.on('call:invite', async ({ callId, userIds }, ack) => {
+      const reply = ackOf(ack);
+      try {
+        const live = calls.getLive(callId);
+        if (!live || !live.members.has(String(socket.user.id))) { reply({ error: 'You are not on this call.' }); return; }
+        const call = await callModel.getCallById(callId);
+        if (!call || !['ringing', 'ongoing'].includes(call.status)) { reply({ error: 'The call has ended.' }); return; }
+        const ids = [...new Set((Array.isArray(userIds) ? userIds : []).map((id) => parseInt(id, 10)).filter(Number.isFinite))]
+          .filter((id) => !live.members.has(String(id)));
+        if (!ids.length) { reply({ error: 'Choose at least one person who is not on the call.' }); return; }
+        const { rows: existing } = await require('../config/db').query('SELECT id FROM users WHERE id = ANY($1)', [ids]);
+        const validIds = existing.map((row) => row.id);
+        if (!validIds.length) { reply({ error: 'Those people were not found.' }); return; }
+
+        let upgraded = false;
+        if (!live.isGroup) {
+          await callModel.markCallGroup(callId);
+          live.isGroup = true;
+          upgraded = true;
+        }
+        const ringing = await callModel.inviteParticipants(callId, validIds, socket.user.id);
+        const { rows: [inviter] } = await require('../config/db').query('SELECT username, full_name FROM users WHERE id = $1', [socket.user.id]);
+        const conversation = await chatModel.findConversationById(call.conversation_id);
+        const memberIds = [...live.members.keys()].map(Number);
+
+        if (upgraded) {
+          // Both people switch from the one-to-one connection to the group connection.
+          calls.emitToUsers(memberIds, 'call:upgrade', {
+            callId: call.id, conversationId: call.conversation_id, callType: call.call_type, participantIds: memberIds,
+          });
+        }
+        const offline = [];
+        ringing.forEach((userId) => {
+          if (!isUserOnline(userId)) { offline.push(userId); }
+          io.to(userRoom(userId)).emit('group-call:incoming', {
+            callId: call.id,
+            conversationId: call.conversation_id,
+            callType: call.call_type,
+            fromUserId: socket.user.id,
+            groupName: conversation?.type === 'group' ? conversation.name : null,
+            invitedBy: displayName(inviter),
+            invited: true,
+          });
+          calls.startRingTimer(call, userId, async () => {
+            if (await callModel.markParticipantMissed(call.id, userId)) {
+              calls.emitToUsers([userId], 'call:invite-expired', { callId: call.id });
+              await calls.broadcastParticipants(call.id);
+            }
+          });
+        });
+        await calls.broadcastParticipants(callId);
+        reply({ ok: true, invited: ringing, offline, upgraded });
+      } catch (err) {
+        console.error('call:invite failed:', err);
+        reply({ error: 'Could not add people to the call.' });
+      }
+    });
+
+    socket.on('call:participants', async ({ callId }, ack) => {
+      try {
+        if (!(await callModel.isCallParticipant(callId, socket.user.id))) { ackOf(ack)({ error: 'Not on this call.' }); return; }
+        ackOf(ack)({ participants: await calls.participantList(callId) });
+      } catch (err) {
+        ackOf(ack)({ error: 'Could not load participants.' });
+      }
+    });
+
+    // ---------- group calls ----------
+    // Mesh topology: every participant opens a direct RTCPeerConnection to every other participant.
+    // Fine for small groups (a handful of people); a large call would need an SFU.
+
+    // Who is on the group (mesh) connection right now, from the call room's sockets.
+    const meshMembers = (callId) => {
+      const ids = new Set();
+      (io.sockets.adapter.rooms.get(callRoom(callId)) || new Set()).forEach((sid) => {
+        const other = io.sockets.sockets.get(sid);
+        if (other?.user?.id != null) ids.add(Number(other.user.id));
+      });
+      ids.delete(Number(socket.user.id));
+      return [...ids];
+    };
+
+    // Starts a group call for a group conversation (or joins the one already going) and rings
+    // every other member.
+    socket.on('group-call:start', async ({ conversationId, callType }, ack) => {
+      const reply = ackOf(ack);
+      try {
+        const allowed = await chatModel.isParticipant(conversationId, socket.user.id);
+        if (!allowed) { reply({ error: 'Not a participant of this conversation.' }); return; }
 
         let call = await callModel.getActiveCallForConversation(conversationId);
         const participantIds = await chatModel.findParticipantIds(conversationId);
@@ -351,92 +459,104 @@ const registerChatSocket = (io) => {
           const conversation = await chatModel.findConversationById(conversationId);
           participantIds
             .filter((id) => String(id) !== userId)
-            .forEach((id) =>
+            .forEach((id) => {
               io.to(userRoom(id)).emit('group-call:incoming', {
                 callId: call.id,
                 conversationId,
                 callType,
                 fromUserId: socket.user.id,
                 groupName: conversation?.name,
-              })
-            );
+              });
+              calls.startRingTimer(call, id, async () => {
+                if (await callModel.markParticipantMissed(call.id, id)) {
+                  calls.emitToUsers([id], 'call:invite-expired', { callId: call.id });
+                  await calls.broadcastParticipants(call.id);
+                }
+              });
+            });
+        } else {
+          await callModel.inviteParticipants(call.id, [socket.user.id], null).catch(() => {});
         }
 
         socket.join(callRoom(call.id));
         const updatedCall = await callModel.markParticipantJoined(call.id, socket.user.id);
-        const activeParticipantIds = (await callModel.listActiveParticipantIds(call.id)).filter(
-          (id) => String(id) !== userId
-        );
+        calls.addMember(updatedCall, socket.user.id, socket.id);
+        const activeParticipantIds = meshMembers(call.id);
 
-        socket.to(callRoom(call.id)).emit('group-call:participant-joined', {
-          callId: call.id,
-          userId: socket.user.id,
-        });
-        participantIds.forEach((id) => io.to(userRoom(id)).emit('call:state', serializeCall(updatedCall)));
+        socket.to(callRoom(call.id)).emit('group-call:participant-joined', { callId: call.id, userId: socket.user.id });
+        await calls.emitCallState(updatedCall);
+        await calls.broadcastParticipants(call.id);
 
-        if (typeof ack === 'function') {
-          ack({ callId: call.id, callType: updatedCall.call_type, participantIds: activeParticipantIds });
-        }
+        reply({ callId: call.id, callType: updatedCall.call_type, participantIds: activeParticipantIds });
       } catch (err) {
         console.error('group-call:start failed:', err);
-        if (typeof ack === 'function') ack({ error: 'Failed to start group call.' });
+        reply({ error: 'Failed to start group call.' });
       }
     });
 
-    // A member joins an already-ringing/ongoing group call (either after
-    // accepting the 'group-call:incoming' ring, or dropping into a call
-    // that's already going, Teams-style).
+    // Joins a ringing / ongoing group call: after accepting the ring, dropping into a call that is
+    // already going (Teams-style "Join"), being added to a call, or a one-to-one call that became a
+    // group call.
     socket.on('group-call:join', async ({ conversationId, callId }, ack) => {
+      const reply = ackOf(ack);
       try {
-        const allowed = await chatModel.isParticipant(conversationId, socket.user.id);
-        if (!allowed) {
-          if (typeof ack === 'function') ack({ error: 'Not a participant of this conversation.' });
-          return;
+        const call = await callModel.getCallById(callId);
+        if (!call || !['ringing', 'ongoing'].includes(call.status)) { reply({ error: 'This call has already ended.' }); return; }
+        const allowed = (await callModel.isCallParticipant(callId, socket.user.id))
+          || (await chatModel.isParticipant(call.conversation_id, socket.user.id));
+        if (!allowed) { reply({ error: 'You were not invited to this call.' }); return; }
+        if (!(await callModel.isCallParticipant(callId, socket.user.id))) {
+          await callModel.inviteParticipants(callId, [socket.user.id], null);
         }
 
-        const activeParticipantIds = (await callModel.listActiveParticipantIds(callId)).filter(
-          (id) => String(id) !== userId
-        );
-
+        const activeParticipantIds = meshMembers(callId);
         socket.join(callRoom(callId));
         const updatedCall = await callModel.markParticipantJoined(callId, socket.user.id);
+        calls.addMember(updatedCall, socket.user.id, socket.id);
 
-        socket.to(callRoom(callId)).emit('group-call:participant-joined', { callId, userId: socket.user.id });
+        socket.to(callRoom(callId)).emit('group-call:participant-joined', { callId: Number(callId), userId: socket.user.id });
+        await calls.emitCallState(updatedCall);
+        await calls.broadcastParticipants(callId);
 
-        const participantIds = await chatModel.findParticipantIds(conversationId);
-        participantIds.forEach((id) => io.to(userRoom(id)).emit('call:state', serializeCall(updatedCall)));
-
-        if (typeof ack === 'function') {
-          ack({ callId, callType: updatedCall.call_type, participantIds: activeParticipantIds });
-        }
+        reply({ callId: Number(callId), conversationId: call.conversation_id, callType: updatedCall.call_type, participantIds: activeParticipantIds });
       } catch (err) {
         console.error('group-call:join failed:', err);
-        if (typeof ack === 'function') ack({ error: 'Failed to join group call.' });
+        reply({ error: 'Failed to join group call.' });
       }
     });
 
     // Declined the ring without ever joining.
     socket.on('group-call:decline', async ({ callId }) => {
       try {
+        if (!(await callModel.isCallParticipant(callId, socket.user.id))) return;
         await callModel.markParticipantRejected(callId, socket.user.id);
+        calls.clearRingTimer(callId, socket.user.id);
         io.to(callRoom(callId)).emit('group-call:participant-declined', { callId, userId: socket.user.id });
+        await calls.broadcastParticipants(callId);
+        // Everyone the starter rang declined and the starter is alone: still the starter's call to end.
       } catch (err) {
         console.error('group-call:decline failed:', err);
       }
     });
 
-    // Per-peer WebRTC signaling within a group call — same shape as the 1:1
-    // events, just also carrying callId so the client can route it to the
-    // right mesh connection.
+    // Per-peer WebRTC signaling within a group call — only between people on that call.
+    const inSameCall = (callId, toUserId) => {
+      const live = calls.getLive(callId);
+      return Boolean(live && live.members.has(String(socket.user.id)) && live.members.has(String(toUserId)));
+    };
+
     socket.on('group-call:offer', ({ toUserId, sdp, callId }) => {
+      if (!inSameCall(callId, toUserId)) return;
       io.to(userRoom(toUserId)).emit('group-call:offer', { fromUserId: socket.user.id, sdp, callId });
     });
 
     socket.on('group-call:answer', ({ toUserId, sdp, callId }) => {
+      if (!inSameCall(callId, toUserId)) return;
       io.to(userRoom(toUserId)).emit('group-call:answer', { fromUserId: socket.user.id, sdp, callId });
     });
 
     socket.on('group-call:ice-candidate', ({ toUserId, candidate, callId }) => {
+      if (!inSameCall(callId, toUserId)) return;
       io.to(userRoom(toUserId)).emit('group-call:ice-candidate', { fromUserId: socket.user.id, candidate, callId });
     });
 
@@ -450,39 +570,17 @@ const registerChatSocket = (io) => {
       });
     });
 
-    const leaveGroupCall = async (callId) => {
-      try {
-        socket.leave(callRoom(callId));
-        await callModel.markParticipantLeft(callId, socket.user.id);
-        socket.to(callRoom(callId)).emit('group-call:participant-left', { callId, userId: socket.user.id });
-
-        const remaining = await callModel.countActiveParticipants(callId);
-        if (remaining === 0) {
-          const call = await callModel.finalizeCall(callId);
-          if (call) {
-            const participantIds = await chatModel.findParticipantIds(call.conversation_id);
-            participantIds.forEach((id) => io.to(userRoom(id)).emit('call:state', serializeCall(call)));
-          }
-        }
-      } catch (err) {
-        console.error('group-call leave failed:', err);
-      }
-    };
-
-    socket.on('group-call:leave', ({ callId }) => leaveGroupCall(callId));
-
-    // --- disconnect ---
-    // Use 'disconnecting' (fired BEFORE socket.io removes the socket from
-    // its rooms) rather than 'disconnect' so we can still see which
-    // call:<id> rooms this connection was in and clean those up too —
-    // otherwise a dropped tab/network blip would leave a phantom
-    // "still in the call" participant behind forever.
-    socket.on('disconnecting', () => {
-      const callRoomsJoined = Array.from(socket.rooms || []).filter((room) => room.startsWith('call:'));
-      socket.data.callRoomsAtDisconnect = callRoomsJoined;
+    socket.on('group-call:leave', async ({ callId }) => {
+      socket.leave(callRoom(callId));
+      await calls.removeMember(callId, socket.user.id, { cause: 'left' });
     });
 
+    // --- disconnect ---
+    // Calls are not ended at once: the user gets a short grace period to reconnect (network blip,
+    // reload). If they do not come back, a one-to-one call ends for the other person too and a
+    // group call continues without them (services/chat/calls.js).
     socket.on('disconnect', async () => {
+      calls.socketGone(userId, socket.id);
       const sockets = onlineUsers.get(userId);
       if (sockets) {
         sockets.delete(socket.id);
@@ -500,12 +598,6 @@ const registerChatSocket = (io) => {
             console.error('Failed to record last_seen on disconnect:', err);
           }
         }
-      }
-
-      const callRoomsJoined = socket.data.callRoomsAtDisconnect || [];
-      for (const room of callRoomsJoined) {
-        const callId = parseInt(room.slice('call:'.length), 10);
-        if (!Number.isNaN(callId)) await leaveGroupCall(callId);
       }
     });
   });

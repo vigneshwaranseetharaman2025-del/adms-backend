@@ -57,21 +57,27 @@ const getCurrentYearTemplates = async (limit = 4, accessUserId = null) => (await
    LIMIT $1`, accessUserId ? [limit, accessUserId] : [limit]
 )).rows;
 
+// Newest event first. A folder is ranked by the event date entered when it was created or edited;
+// folders without one fall back to their latest photo's event date, then to the upload date.
+// Dates are returned as plain YYYY-MM-DD so they never shift with the server's time zone.
 const getRecentGalleries = async () => (await pool.query(
-    `SELECT f.folder_key AS id, f.name, f.event_date, f.category, COUNT(g.id)::int AS photo_count,
-      latest.thumbnail_key, latest.storage_key, latest.event_date AS latest_event_date,
+    `SELECT f.folder_key AS id, f.name,
+      TO_CHAR(f.event_date::date, 'YYYY-MM-DD') AS event_date, f.category, COUNT(g.id)::int AS photo_count,
+      latest.thumbnail_key, latest.storage_key,
+      TO_CHAR(COALESCE(f.event_date::date, latest.event_date::date), 'YYYY-MM-DD') AS latest_event_date,
       latest.uploaded_at AS latest_uploaded_at
    FROM gallery_folders f
    JOIN gallery_photos g ON g.folder_id = f.folder_key
    LEFT JOIN LATERAL (
-    SELECT thumbnail_key, storage_key, uploaded_at, COALESCE(event_date, f.event_date) AS event_date
+    SELECT thumbnail_key, storage_key, uploaded_at, event_date
      FROM gallery_photos
      WHERE folder_id = f.folder_key
      ORDER BY uploaded_at DESC NULLS LAST, id DESC
      LIMIT 1
    ) latest ON true
   GROUP BY f.folder_key, f.name, f.event_date, f.category, latest.thumbnail_key, latest.storage_key, latest.event_date, latest.uploaded_at
-   ORDER BY MAX(g.uploaded_at) DESC NULLS LAST, f.folder_key ASC
+   ORDER BY COALESCE(f.event_date::date, latest.event_date::date, latest.uploaded_at::date) DESC NULLS LAST,
+     latest.uploaded_at DESC NULLS LAST, f.folder_key ASC
    LIMIT 8`
 )).rows;
 

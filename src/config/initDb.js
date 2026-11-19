@@ -196,6 +196,21 @@ const createTables = async () => {
     await pool.query(`ALTER TABLE gallery_photos ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NOT NULL DEFAULT NOW();`);
     await pool.query(`ALTER TABLE gallery_photos ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP;`);
 
+    // Gallery folder details (event date / category), per-folder storage directory and the
+    // untouched upload filename. All idempotent: existing columns and data are left as they are.
+    await pool.query(`ALTER TABLE gallery_folders ADD COLUMN IF NOT EXISTS event_date DATE;`);
+    await pool.query(`ALTER TABLE gallery_folders ADD COLUMN IF NOT EXISTS category VARCHAR(100);`);
+    await pool.query(`ALTER TABLE gallery_folders ADD COLUMN IF NOT EXISTS storage_dir VARCHAR(255);`);
+    await pool.query(`ALTER TABLE gallery_photos ADD COLUMN IF NOT EXISTS event_date DATE;`);
+    await pool.query(`ALTER TABLE gallery_photos ADD COLUMN IF NOT EXISTS source_filename VARCHAR(255);`);
+    // Upright pixel size of the photo, so the lightbox can pick a right-sized copy (srcSet) instead of
+    // always downloading the full original. Filled at upload; older photos are filled the first time
+    // they are listed (0 = could not be read).
+    await pool.query(`ALTER TABLE gallery_photos ADD COLUMN IF NOT EXISTS image_width INTEGER;`);
+    await pool.query(`ALTER TABLE gallery_photos ADD COLUMN IF NOT EXISTS image_height INTEGER;`);
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS ux_gallery_folders_storage_dir ON gallery_folders(storage_dir) WHERE storage_dir IS NOT NULL;`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_gallery_photos_folder ON gallery_photos(folder_id, id);`);
+
     await pool.query(`
       CREATE TABLE IF NOT EXISTS gallery_comments (
         id SERIAL PRIMARY KEY,
@@ -321,6 +336,59 @@ const createTables = async () => {
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_calls_conversation_id ON calls(conversation_id);`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_call_participants_call_id ON call_participants(call_id);`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_call_participants_user_id ON call_participants(user_id);`);
+
+    // ---------- Chat: voice duration, call history entries, sidebar sections ----------
+    // Voice messages: the length measured while recording (MediaRecorder WebM files carry no
+    // duration, so players showed 0:00). Call entries in the chat: message_type 'call' + call_id.
+    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS duration_ms INTEGER;`);
+    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS call_id INTEGER REFERENCES calls(id) ON DELETE SET NULL;`);
+    // Snapshot of the call (type, status, duration, participants) so the entry stays the same for
+    // everyone even after someone deletes the call from their own Calls list.
+    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS metadata JSONB;`);
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_call_id ON messages(call_id) WHERE call_id IS NOT NULL;`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_conversation_created ON messages(conversation_id, created_at DESC, id DESC);`);
+    // Dashboard start-up queries (shared files, recent activity) match chat attachments to documents and
+    // gallery photos by storage_key, and list a user's own shared files. Without these indexes every
+    // dashboard load scans the whole messages, documents and gallery_photos tables.
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_documents_storage_key ON documents(storage_key) WHERE storage_key IS NOT NULL;`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_gallery_photos_storage_key ON gallery_photos(storage_key) WHERE storage_key IS NOT NULL;`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_storage_key ON messages(storage_key) WHERE storage_key IS NOT NULL;`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_messages_sender_created ON messages(sender_id, created_at DESC);`);
+    // How a call ended (completed | missed | declined | failed) and when it was last seen alive,
+    // so a call whose last participant vanished (closed browser, lost network, server restart) is closed.
+    await pool.query(`ALTER TABLE calls ADD COLUMN IF NOT EXISTS end_reason VARCHAR(20);`);
+    await pool.query(`ALTER TABLE calls ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMP;`);
+    await pool.query(`ALTER TABLE call_participants ADD COLUMN IF NOT EXISTS invited_by INTEGER REFERENCES users(id) ON DELETE SET NULL;`);
+    // Teams-style sidebar: Favorites and custom sections, per user.
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS chat_folders (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name VARCHAR(80) NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+    `);
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_folders_user_name ON chat_folders(user_id, LOWER(name));`);
+    await pool.query(`ALTER TABLE conversation_participants ADD COLUMN IF NOT EXISTS is_favorite BOOLEAN NOT NULL DEFAULT FALSE;`);
+    await pool.query(`ALTER TABLE conversation_participants ADD COLUMN IF NOT EXISTS folder_id INTEGER REFERENCES chat_folders(id) ON DELETE SET NULL;`);
+    // Pinned chats and pinned messages, per user (one person's pins never affect anyone else).
+    await pool.query(`ALTER TABLE conversation_participants ADD COLUMN IF NOT EXISTS is_pinned BOOLEAN NOT NULL DEFAULT FALSE;`);
+    await pool.query(`ALTER TABLE conversation_participants ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMP;`);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS message_pins (
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        pinned_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, message_id)
+      );
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_message_pins_user_conversation ON message_pins(user_id, conversation_id);`);
+    // "Message yourself": one personal conversation (type 'self', only its owner as participant) per user.
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_self_owner ON conversations(created_by) WHERE type = 'self';`);
+    // Forwarded messages: who wrote the original and when ({ fromUserId, fromName, originalMessageId, originalSentAt }).
+    await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS forwarded JSONB;`);
 
     await initAutomationSchema();
     await initEmailAssetSchema();

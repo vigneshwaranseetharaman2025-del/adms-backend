@@ -263,25 +263,46 @@ const getProfile = async (req, res, next) => {
   }
 };
 
-// Fields a user may change on their own profile. Job role and manager are set by an
-// administrator; access level only through the Administration access controls.
-const SELF_EDITABLE = ['full_name', 'email', 'phone_number', 'department', 'location', 'employee_id', 'join_date', 'bio', 'profile_photo_url'];
+// What a person may change on their own profile: their name and their profile picture. Everything
+// else (email, employee ID, date of joining, department, phone, location, bio, job role, manager,
+// access level) is organisation data kept by administrators in User Management.
+const SELF_EDITABLE = ['full_name', 'profile_photo_url'];
+const SELF_READ_ONLY = {
+  email: 'Email', employee_id: 'Employee ID', join_date: 'Date of Joining', department: 'Department',
+  phone_number: 'Phone', location: 'Location', bio: 'Bio', role: 'Role', manager: 'Manager', manager_id: 'Manager', access_level: 'Access level',
+};
+const sameValue = (field, sent, stored) => {
+  if (field === 'join_date') {
+    const day = (v) => (v instanceof Date ? `${v.getFullYear()}-${String(v.getMonth() + 1).padStart(2, '0')}-${String(v.getDate()).padStart(2, '0')}` : String(v || '').slice(0, 10));
+    return day(sent) === day(stored);
+  }
+  return String(sent ?? '').trim() === String(stored ?? '').trim();
+};
 
 const updateProfile = async (req, res, next) => {
   try {
     const body = req.body || {};
+    // Sending an unchanged read-only value is fine (older screens send the whole form); changing it is not.
+    const stored = await findUserById(req.user.id);
+    if (!stored) return res.status(404).json({ message: 'User not found.' });
+    const blocked = Object.keys(SELF_READ_ONLY).filter((field) => body[field] !== undefined && !sameValue(field, body[field], stored[field]));
+    if (blocked.length) {
+      return res.status(403).json({
+        message: `You can only change your name and profile picture. ${[...new Set(blocked.map((f) => SELF_READ_ONLY[f]))].join(', ')} ${blocked.length > 1 ? 'are' : 'is'} managed by your administrator.`,
+        fields: blocked,
+      });
+    }
     const profileData = Object.fromEntries(SELF_EDITABLE.filter((key) => body[key] !== undefined).map((key) => [key, body[key]]));
-    if (can(req.user.access_level, 'users.edit')) {
-      if (body.role !== undefined) profileData.role = body.role;
-      if (body.manager_id !== undefined) {
-        if (body.manager_id !== null && String(body.manager_id) === String(req.user.id)) {
-          return res.status(400).json({ message: 'You cannot be your own manager.' });
-        }
-        profileData.manager_id = body.manager_id;
-      } else if (body.manager !== undefined) {
-        profileData.manager_id = body.manager ? await findManagerIdByName(body.manager, req.user.id) : null;
-        profileData.manager = body.manager || undefined;
-      }
+    if (profileData.full_name !== undefined) {
+      const name = String(profileData.full_name || '').replace(/\s+/g, ' ').trim();
+      if (!name) return res.status(400).json({ message: 'Full name is required.' });
+      if (name.length > 100) return res.status(400).json({ message: 'Full name can be at most 100 characters.' });
+      profileData.full_name = name;
+    }
+    if (profileData.profile_photo_url !== undefined && profileData.profile_photo_url !== stored.profile_photo_url) {
+      // Only a photo uploaded through /profile/photo (or removing it) — not any address on the internet.
+      const value = String(profileData.profile_photo_url || '');
+      if (value && !/\/profile-photos\//.test(value)) return res.status(400).json({ message: 'Upload the profile picture with the camera or photo button.' });
     }
     const updatedUser = await updateUserProfile(req.user.id, profileData);
     if (!updatedUser) {
@@ -497,6 +518,52 @@ const getUser = async (req, res, next) => {
   } catch (error) { next(error); }
 };
 
+// ---------- Bulk import (User Management → Import users) ----------
+const userImport = require('../services/userImport');
+const importError = (res, error) => (error instanceof userImport.ImportError ? res.status(error.status).json({ message: error.message }) : null);
+
+/** GET /auth/users/import/template?format=xlsx|csv */
+const importTemplate = async (req, res, next) => {
+  try {
+    if (String(req.query.format || 'xlsx').toLowerCase() === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="adms-user-import-template.csv"');
+      return res.send(userImport.buildTemplateCsv());
+    }
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="adms-user-import-template.xlsx"');
+    return res.send(userImport.buildTemplateXlsx());
+  } catch (error) { next(error); }
+};
+
+/** POST /auth/users/import/preview (multipart "file") — reads and checks the sheet, changes nothing. */
+const importPreview = async (req, res, next) => {
+  try {
+    res.json(await userImport.preview(req.file, { id: req.user.id, access_level: req.user.access_level }));
+  } catch (error) {
+    if (!importError(res, error)) next(error);
+  }
+};
+
+/**
+ * POST /auth/users/import (multipart "file" + "defaultPassword") — the same file as the preview is
+ * read and checked again on the server (nothing the browser says about the rows is trusted), then
+ * every valid row is saved.
+ */
+const importUsers = async (req, res, next) => {
+  try {
+    const { rows } = userImport.readFile(req.file);
+    const result = await userImport.runImport(rows, {
+      actor: { id: req.user.id, access_level: req.user.access_level },
+      defaultPassword: resolvePassword(req.body?.defaultPassword, req.body?.encryptedDefaultPassword) || '',
+    });
+    result.created.forEach((user) => { if (user.email) void emitAutomationEvent('user_registered', { email: user.email, userId: user.id, eventKey: `user:${user.id}` }); });
+    res.json(result);
+  } catch (error) {
+    if (!importError(res, error)) next(error);
+  }
+};
+
 const ADMIN_EDITABLE = ['full_name', 'email', 'phone_number', 'department', 'role', 'location', 'employee_id', 'join_date', 'bio'];
 
 /** PATCH /auth/users/:id — profile fields, manager and (if allowed) access level, in one transaction. */
@@ -642,6 +709,9 @@ const updateRole = async (req, res, next) => {
 };
 
 module.exports = {
+  importTemplate,
+  importPreview,
+  importUsers,
   login,
   register,
   changePassword,

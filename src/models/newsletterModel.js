@@ -137,6 +137,95 @@ const deleteNewsletterDraft = async (id) => {
   return deleted ? { ...deleted, storageKeys: [...deleted.imageKeys, deleted.imageKey].filter(Boolean) } : null;
 };
 
+/* ------------------------- deleting a campaign (Reports) ------------------------- */
+
+const ACTIVE_SEND_STATUSES = ['queued', 'sending', 'paused', 'cancelling'];
+const tableExists = async (db, name) => Boolean((await db.query('SELECT to_regclass($1) AS t', [`public.${name}`])).rows[0]?.t);
+
+/**
+ * What deleting this campaign would remove, and what stops it. Automations and scheduled emails only
+ * hold the campaign id inside their settings (no foreign key), so they are checked here: a campaign that
+ * an active / paused automation or a pending scheduled email still uses cannot be deleted.
+ */
+const getCampaignDeletionSummary = async (id, db = pool) => {
+  const { rows: [campaign] } = await db.query(
+    `SELECT n.id, n.title, n.subject, n.status, n.is_blog AS "isBlog",
+            (SELECT COUNT(*)::int FROM newsletter_sends s WHERE s.newsletter_id = n.id) AS "sendCount",
+            (SELECT COUNT(*)::int FROM newsletter_sends s WHERE s.newsletter_id = n.id AND s.kind = 'resend') AS "resendCount",
+            (SELECT COUNT(*)::int FROM newsletter_tracking t WHERE t.newsletter_id = n.id) AS "recipientRows",
+            (SELECT COUNT(*)::int FROM newsletter_tracking t WHERE t.newsletter_id = n.id AND t.opened_at IS NOT NULL) AS opened,
+            (SELECT COUNT(*)::int FROM newsletter_tracking t WHERE t.newsletter_id = n.id AND t.clicked_at IS NOT NULL) AS clicked,
+            (SELECT MIN(s.started_at) FROM newsletter_sends s WHERE s.newsletter_id = n.id) AS "firstSentAt",
+            (SELECT MAX(s.started_at) FROM newsletter_sends s WHERE s.newsletter_id = n.id) AS "lastSentAt",
+            EXISTS (SELECT 1 FROM newsletter_sends s WHERE s.newsletter_id = n.id AND s.status = ANY($2::text[])) AS "activeSend"
+     FROM newsletters n WHERE n.id = $1`,
+    [id, ACTIVE_SEND_STATUSES]
+  );
+  if (!campaign) return null;
+  const blockers = [];
+  if (campaign.activeSend) blockers.push('It is being sent right now (or the send is paused). Cancel the send first.');
+  if (await tableExists(db, 'automations')) {
+    // The id sits in workflow steps (config.newsletterId) or the trigger ("opened / clicked campaign X").
+    const pattern = `"newsletterId": "?${Number(id)}"?[,}]`;
+    const { rows } = await db.query(
+      `SELECT name FROM automations WHERE status IN ('active', 'paused') AND (workflow::text ~ $1 OR trigger_config::text ~ $1) ORDER BY name LIMIT 5`,
+      [pattern]
+    );
+    if (rows.length) blockers.push(`It is used by the automation${rows.length === 1 ? '' : 's'} ${rows.map((r) => `"${r.name}"`).join(', ')}. Change or pause ${rows.length === 1 ? 'it' : 'them'} first.`);
+  }
+  if (await tableExists(db, 'scheduled_emails')) {
+    const { rows } = await db.query(
+      `SELECT name FROM scheduled_emails WHERE newsletter_id = $1 AND status IN ('scheduled', 'processing') ORDER BY scheduled_at LIMIT 5`,
+      [id]
+    );
+    if (rows.length) blockers.push(`It is scheduled to be sent by ${rows.map((r) => `"${r.name}"`).join(', ')}. Cancel the scheduled email first.`);
+  }
+  return { ...campaign, blockers };
+};
+
+/**
+ * Permanently deletes one campaign and its report data: delivery events, recipient tracking rows, send
+ * records, its images and the campaign itself, in one transaction (children first, so it works with or
+ * without foreign keys / ON DELETE CASCADE). Contacts, lists, templates and other campaigns are never
+ * touched: every statement is limited to this campaign's id or its own send ids.
+ * Returns { deleted: {...summary, storageKeys} } or { blockers } or null (not found).
+ */
+const deleteCampaign = async (id) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Lock the campaign row: a send cannot start for it while it is being deleted.
+    const { rows: [locked] } = await client.query('SELECT id, image_key FROM newsletters WHERE id = $1 FOR UPDATE', [id]);
+    if (!locked) { await client.query('ROLLBACK'); return null; }
+    const summary = await getCampaignDeletionSummary(id, client);
+    if (summary.blockers.length) { await client.query('ROLLBACK'); return { blockers: summary.blockers, summary }; }
+
+    const { rows: sendRows } = await client.query('SELECT id FROM newsletter_sends WHERE newsletter_id = $1', [id]);
+    const sendIds = sendRows.map((r) => r.id);
+    if (await tableExists(client, 'newsletter_events')) {
+      await client.query(
+        `DELETE FROM newsletter_events
+         WHERE send_id = ANY($1::int[]) OR tracking_id IN (SELECT t.id FROM newsletter_tracking t WHERE t.newsletter_id = $2)`,
+        [sendIds, id]
+      );
+    }
+    await client.query('DELETE FROM newsletter_tracking WHERE newsletter_id = $1 OR send_id = ANY($2::int[])', [id, sendIds]);
+    await client.query('DELETE FROM newsletter_sends WHERE newsletter_id = $1', [id]);
+    const { rows: images } = await client.query('DELETE FROM newsletter_images WHERE newsletter_id = $1 RETURNING storage_key', [id]);
+    // Finished scheduled emails and draft automations are history of their own and are left untouched.
+    await client.query('DELETE FROM newsletters WHERE id = $1', [id]);
+    await client.query('COMMIT');
+    return {
+      deleted: { ...summary, storageKeys: [...images.map((r) => r.storage_key), locked.image_key].filter(Boolean) },
+    };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
 const findOrganisationEmails = async () => (await pool.query(
   `SELECT DISTINCT LOWER(TRIM(email)) AS email FROM (
      SELECT email FROM users WHERE email IS NOT NULL AND TRIM(email) <> ''
@@ -328,4 +417,4 @@ const deleteNewsletterTemplate = async (id) => (await pool.query(
   `DELETE FROM newsletter_templates WHERE id = $1 AND is_builtin = FALSE RETURNING id`, [id]
 )).rows[0] || null;
 
-module.exports = { SaveConflictError, listNewsletters, listSentNewsletters, getNewsletterStats, findNewsletterById, saveNewsletter, deleteNewsletterDraft, findOrganisationEmails, listOrganisationRecipients, createNewsletterContact, bulkImportNewsletterContacts, deleteNewsletterContact, listNewsletterGroups, createNewsletterGroup, updateNewsletterGroup, deleteNewsletterGroup, listNewsletterImages, createNewsletterImage, updateNewsletterImageUrl, findNewsletterImage, deleteNewsletterImage, deleteNewsletterImages, createNewsletterTracking, markNewsletterTrackingSent, markNewsletterOpened, markNewsletterClicked, listNewsletterTracking, markNewsletterSent, listPublishedNewsletters, findPublishedNewsletterById, updateNewsletterImage, listNewsletterTemplates, findNewsletterTemplateById, createNewsletterTemplate, deleteNewsletterTemplate };
+module.exports = { SaveConflictError, getCampaignDeletionSummary, deleteCampaign, listNewsletters, listSentNewsletters, getNewsletterStats, findNewsletterById, saveNewsletter, deleteNewsletterDraft, findOrganisationEmails, listOrganisationRecipients, createNewsletterContact, bulkImportNewsletterContacts, deleteNewsletterContact, listNewsletterGroups, createNewsletterGroup, updateNewsletterGroup, deleteNewsletterGroup, listNewsletterImages, createNewsletterImage, updateNewsletterImageUrl, findNewsletterImage, deleteNewsletterImage, deleteNewsletterImages, createNewsletterTracking, markNewsletterTrackingSent, markNewsletterOpened, markNewsletterClicked, listNewsletterTracking, markNewsletterSent, listPublishedNewsletters, findPublishedNewsletterById, updateNewsletterImage, listNewsletterTemplates, findNewsletterTemplateById, createNewsletterTemplate, deleteNewsletterTemplate };

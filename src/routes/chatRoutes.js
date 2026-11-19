@@ -16,6 +16,17 @@ const {
   markConversationRead,
   uploadChatMedia,
   streamChatMedia,
+  getFolders,
+  createFolder,
+  renameFolder,
+  deleteFolder,
+  setConversationFolder,
+  setConversationFavorite,
+  setConversationPinned,
+  getPinnedMessages,
+  setMessagePinned,
+  openSelfConversation,
+  getChatUserProfile,
 } = require('../controllers/chatController');
 const share = require('../controllers/chatShareController');
 const { getCallHistory, deleteCallHistoryItem, clearCallHistory } = require('../controllers/callController');
@@ -28,12 +39,25 @@ const upload = multer({
 const router = express.Router();
 
 router.get('/users', authenticateToken, getChatUsers);
+router.get('/users/:id/profile', authenticateToken, getChatUserProfile);
 router.get('/conversations', authenticateToken, getConversations);
 router.post('/conversations/direct', authenticateToken, openDirectConversation);
+router.post('/conversations/self', authenticateToken, openSelfConversation);
 router.get('/conversations/:id/messages', authenticateToken, getMessages);
 router.post('/conversations/:id/clear', authenticateToken, clearConversation);
 router.post('/conversations/:id/read', authenticateToken, markConversationRead);
 router.post('/conversations/:id/media', authenticateToken, upload.single('file'), uploadChatMedia);
+router.put('/conversations/:id/favorite', authenticateToken, setConversationFavorite);
+router.put('/conversations/:id/folder', authenticateToken, setConversationFolder);
+router.put('/conversations/:id/pin', authenticateToken, setConversationPinned);
+router.get('/conversations/:id/pins', authenticateToken, getPinnedMessages);
+router.put('/messages/:id/pin', authenticateToken, setMessagePinned);
+
+// --- Sidebar sections (per user) ---
+router.get('/folders', authenticateToken, getFolders);
+router.post('/folders', authenticateToken, createFolder);
+router.patch('/folders/:id', authenticateToken, renameFolder);
+router.delete('/folders/:id', authenticateToken, deleteFolder);
 
 // --- Groups ---
 router.post('/groups', authenticateToken, createGroup);

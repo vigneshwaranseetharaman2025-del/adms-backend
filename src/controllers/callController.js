@@ -17,6 +17,7 @@ const getCallHistory = async (req, res, next) => {
       callType: row.call_type,
       isGroup: row.is_group,
       status: row.status, // ringing | ongoing | ended | missed | rejected
+      endReason: row.end_reason || null, // completed | missed | declined | failed
       direction: String(row.caller_id) === String(req.user.id) ? 'outgoing' : 'incoming',
       startedAt: row.started_at,
       answeredAt: row.answered_at,

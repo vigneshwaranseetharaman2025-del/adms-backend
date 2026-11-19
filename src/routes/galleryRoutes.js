@@ -20,7 +20,7 @@ const {
   getGalleryFolders,
   updateGalleryFolderEventDateHandler,
   updateGalleryFolderMetadataHandler,
-  renameGalleryFolderHandler,
+  updateGalleryFolderHandler,
   deleteGalleryFolderHandler,
 } = require('../controllers/galleryController');
 
@@ -37,7 +37,8 @@ const canManage = requireCapability('gallery.manage');
 router.get('/', authenticateToken, getGalleryItems);
 router.get('/folders', authenticateToken, getGalleryFolders);
 router.post('/folders', authenticateToken, canManage, createGalleryFolderHandler);
-router.patch('/folders/:folderKey', authenticateToken, canManage, renameGalleryFolderHandler);
+// Edit a folder: name, event category, event date and/or description (send only what changed).
+router.patch('/folders/:folderKey', authenticateToken, canManage, updateGalleryFolderHandler);
 router.patch('/folders/:folderKey/event-date', authenticateToken, canManage, updateGalleryFolderEventDateHandler);
 router.patch('/folders/:folderKey/metadata', authenticateToken, canManage, updateGalleryFolderMetadataHandler);
 router.delete('/folders/:folderKey', authenticateToken, canManage, deleteGalleryFolderHandler);

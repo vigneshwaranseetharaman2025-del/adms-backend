@@ -15,6 +15,7 @@ const automationScheduler = require('./src/services/automation/scheduler');
 const { verifyMailer } = require('./src/config/mailer');
 const { campaignWorker } = require('./src/services/campaign/worker');
 const { trackingStatus } = require('./src/services/campaign/trackingOrigin');
+const { renditionMiddleware } = require('./src/services/galleryRenditions');
 
 const app = express();
 const options = {
@@ -45,6 +46,9 @@ app.use('/api/newsletters', express.json({ limit: '10mb' }));
 app.use(express.json());
 
 if ((process.env.STORAGE_PROVIDER || 'local').toLowerCase() === 'local') {
+  // Display-sized gallery photos for the lightbox (built once, then served from disk).
+  // Must come before the static handler below.
+  app.use('/files/_renditions', renditionMiddleware);
   app.use(
     '/files',
     express.static(path.join(__dirname, 'uploads'), {

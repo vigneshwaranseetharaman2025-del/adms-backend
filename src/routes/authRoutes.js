@@ -24,6 +24,9 @@ const {
   getRolePermissions,
   saveRolePermissions,
   updateRole,
+  importTemplate,
+  importPreview,
+  importUsers,
 } = require('../controllers/authController');
 const { authenticateToken } = require('../middleware/authMiddleware');
 const { requireCapability } = require('../middleware/requireCapability');
@@ -32,6 +35,9 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: parseInt(process.env.MAX_PROFILE_PHOTO_BYTES || `${5 * 1024 * 1024}`, 10) },
 });
+
+// Bulk user import: a CSV / Excel sheet of at most 5 MB.
+const importUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
 
 const router = express.Router();
 
@@ -50,6 +56,9 @@ router.post('/profile/photo', authenticateToken, upload.single('file'), uploadPr
 router.get('/users', authenticateToken, requireCapability('users.view'), listUsers);
 router.get('/users/summary', authenticateToken, requireCapability('users.view'), usersSummary);
 router.get('/users/managers', authenticateToken, requireCapability('users.view'), managerOptions);
+router.get('/users/import/template', authenticateToken, requireCapability('users.create'), importTemplate);
+router.post('/users/import/preview', authenticateToken, requireCapability('users.create'), importUpload.single('file'), importPreview);
+router.post('/users/import', authenticateToken, requireCapability('users.create'), importUpload.single('file'), importUsers);
 router.get('/users/:id', authenticateToken, requireCapability('users.view'), getUser);
 router.patch('/users/:id', authenticateToken, requireCapability('users.edit'), updateUser);
 router.patch('/users/:id/access', authenticateToken, requireCapability('users.grant_admin'), updateAccessLevel);

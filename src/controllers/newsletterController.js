@@ -304,6 +304,40 @@ const removeDraft = async (req, res, next) => {
   } catch (error) { next(error); }
 };
 
+/** GET /:id/delete-summary: what deleting the campaign would remove (for the confirmation). */
+const deletionSummary = async (req, res, next) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const summary = Number.isFinite(id) ? await newsletterModel.getCampaignDeletionSummary(id) : null;
+    if (!summary) return res.status(404).json({ message: 'Campaign not found. It may have been deleted already.' });
+    res.json(summary);
+  } catch (error) { next(error); }
+};
+
+/**
+ * DELETE /:id/permanent: deletes a campaign with its sends, recipient tracking and events (Reports).
+ * Needs campaign edit access (byMethod), and the confirmation must repeat the campaign id.
+ */
+const removeCampaign = async (req, res, next) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id)) return res.status(400).json({ message: 'Invalid campaign.' });
+    if (Number(req.body?.confirmId) !== id) return res.status(400).json({ message: 'The deletion was not confirmed for this campaign.' });
+    const result = await newsletterModel.deleteCampaign(id);
+    if (!result) return res.status(404).json({ message: 'Campaign not found. It may have been deleted already.' });
+    if (result.blockers) return res.status(409).json({ message: `"${result.summary.title || 'This campaign'}" cannot be deleted: ${result.blockers.join(' ')}`, code: 'CAMPAIGN_IN_USE', blockers: result.blockers });
+    const { deleted } = result;
+    // Images that are in the shared library may be used by templates or other campaigns: keep their files.
+    const shared = await emailAssetModel.storageKeysInLibrary(deleted.storageKeys);
+    await Promise.all(deleted.storageKeys.filter((key) => !shared.has(key)).map((key) => storage.delete(key).catch(() => {})));
+    console.info(`[campaigns] user ${req.user.id} deleted campaign ${id} "${deleted.title}" (${deleted.sendCount} sends, ${deleted.recipientRows} recipient rows)`);
+    res.json({
+      message: `Campaign "${deleted.title || 'Untitled campaign'}" and its report data were deleted.`,
+      id, sendCount: deleted.sendCount, recipientRows: deleted.recipientRows,
+    });
+  } catch (error) { next(error); }
+};
+
 const getImage = async (req, res, next) => {
   try {
     const newsletter = await newsletterModel.findNewsletterById(parseInt(req.params.id, 10));
@@ -529,17 +563,43 @@ const cancelSend = async (req, res, next) => {
   } catch (error) { next(error); }
 };
 
+/** Test sends: at most this many addresses per test, so a test can never become a mass send. */
+const TEST_MAX_RECIPIENTS = 20;
+
+/** "a@x.com, b@y.com; c@z.com" or ['a@x.com', 'b@y.com, c@z.com'] -> unique, trimmed, lower-case list. */
+const parseTestRecipients = (value) => {
+  const parts = (Array.isArray(value) ? value : [value])
+    .flatMap((item) => String(item ?? '').split(/[\s,;]+/))
+    .map((email) => email.trim().replace(/^<|>$/g, '').toLowerCase())
+    .filter(Boolean);
+  return [...new Set(parts)];
+};
+
+/**
+ * Sends the campaign as a test. Nothing is written to the campaign: no send row, no tracking rows, no
+ * status change, so reports, recipient counts and the campaign status stay exactly as they were.
+ * Tracking pixels / links are not added (tests use the plain content). Each address gets its own email
+ * personalised with its own merge-tag details; one failing address does not stop the others.
+ */
 const testSend = async (req, res, next) => {
   try {
     const newsletter = await newsletterModel.findNewsletterById(parseInt(req.params.id, 10));
-    const emails = Array.isArray(req.body?.emails) ? [...new Set(req.body.emails.map((email) => String(email).trim().toLowerCase()).filter(Boolean))] : [];
     if (!newsletter) return res.status(404).json({ message: 'Newsletter not found.' });
-    if (!emails.length) return res.status(400).json({ message: 'Choose at least one person to send the test to.' });
-    if (emails.length > 5) return res.status(400).json({ message: 'A test can go to at most 5 people.' });
-    if (!String(newsletter.html_content || '').trim()) return res.status(400).json({ message: 'This campaign has no content yet. Add content and save before sending a test.' });
-    const validRecipients = await newsletterModel.findOrganisationEmails();
-    const invalidEmail = emails.find((email) => !validRecipients.includes(email));
-    if (invalidEmail) return res.status(400).json({ message: `${invalidEmail} is not an organisation member with an email address.` });
+    const emails = parseTestRecipients(req.body?.emails);
+    if (!emails.length) return res.status(400).json({ message: 'Enter at least one email address to send the test to.' });
+    const invalid = emails.filter((email) => !EMAIL_RE.test(email));
+    if (invalid.length) {
+      return res.status(400).json({ message: `Not a valid email address: ${invalid.join(', ')}`, code: 'INVALID_EMAIL', invalid });
+    }
+    if (emails.length > TEST_MAX_RECIPIENTS) {
+      return res.status(400).json({ message: `A test can go to at most ${TEST_MAX_RECIPIENTS} addresses (${emails.length} entered).` });
+    }
+
+    // A test can use the editor's unsaved version, so people can check edits before saving them.
+    const content = req.body?.content ? contentFor({ content: req.body.content }, newsletter) : { subject: newsletter.subject, html: newsletter.html_content };
+    if (content.error) return res.status(400).json({ message: content.error });
+    if (!String(content.html || '').trim()) return res.status(400).json({ message: 'This campaign has no content yet. Add content before sending a test.' });
+    if (!String(content.subject || '').trim()) return res.status(400).json({ message: 'Add a subject line before sending a test.' });
 
     let sender;
     try {
@@ -551,15 +611,12 @@ const testSend = async (req, res, next) => {
       return res.status(503).json({ message: 'The default sender domain could not be loaded (DKIM key problem). Re-verify it under Domain authentication or remove it as default.', code: 'SENDER_IDENTITY' });
     }
 
-    // A test can use the editor's unsaved version, so people can check edits before saving them.
-    const content = req.body?.content ? contentFor({ content: req.body.content }, newsletter) : { subject: newsletter.subject, html: newsletter.html_content };
-    if (content.error) return res.status(400).json({ message: content.error });
-
-    // Each tester sees the email personalised for themselves.
     const delivered = [];
+    const failed = [];
+    let firstError = null;
     for (const email of emails) {
-      const profile = await getRecipientProfile(email);
       try {
+        const profile = await getRecipientProfile(email);
         await mailer.sendMail({
           ...sender,
           to: email,
@@ -568,14 +625,20 @@ const testSend = async (req, res, next) => {
         });
         delivered.push(email);
       } catch (error) {
-        const { status, message } = describeMailError(error);
+        const described = describeMailError(error);
+        firstError = firstError || described;
+        failed.push({ email, error: described.message });
         console.error(`[test-send] newsletter ${newsletter.id} to ${email} failed: ${error?.code || ''} ${error?.message}`);
-        const prefix = delivered.length ? `Sent to ${delivered.join(', ')}, but stopped at ${email}. ` : '';
-        return res.status(status).json({ message: `${prefix}${message}`, code: 'MAIL_SEND_FAILED', delivered });
       }
     }
-    res.json({ message: `Test email sent to ${delivered.join(', ')}.`, delivered });
+
+    if (!delivered.length) {
+      return res.status(firstError?.status || 502).json({ message: `The test email could not be sent. ${firstError?.message || ''}`.trim(), code: 'MAIL_SEND_FAILED', delivered, failed });
+    }
+    const sentText = `Test email sent to ${delivered.length === 1 ? delivered[0] : `${delivered.length} addresses`}.`;
+    const failedText = failed.length ? ` Not sent to ${failed.map((f) => f.email).join(', ')}: ${failed[0].error}` : '';
+    res.json({ message: `${sentText}${failedText}`, delivered, failed, partial: failed.length > 0 });
   } catch (error) { next(error); }
 };
 
-module.exports = { resend, previewAudience, list, sent, getOne, published, publishedOne, trackingPixel, trackClick, stats, recipients, createContact, importContacts, removeContact, tracking, groups, createGroup, updateGroup, deleteGroup, uploadImage, uploadImages, getImage, getImageAsset, deleteImage, removeDraft, save, send, sendProgress, cancelSend, testSend, listTemplates, saveTemplate, removeTemplate };
+module.exports = { deletionSummary, removeCampaign, resend, previewAudience, list, sent, getOne, published, publishedOne, trackingPixel, trackClick, stats, recipients, createContact, importContacts, removeContact, tracking, groups, createGroup, updateGroup, deleteGroup, uploadImage, uploadImages, getImage, getImageAsset, deleteImage, removeDraft, save, send, sendProgress, cancelSend, testSend, listTemplates, saveTemplate, removeTemplate };

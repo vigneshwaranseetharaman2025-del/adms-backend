@@ -64,8 +64,24 @@ const loadShareable = async (source, id, user) => {
   const message = await chatModel.findMessageById(id);
   if (!message || message.deleted_at) return { error: [404, 'Message not found.'] };
   if (!(await chatModel.isParticipant(message.conversation_id, user.id))) return { error: [403, 'You are not part of this conversation.'] };
-  if (!SHAREABLE.includes(message.message_type) || !message.storage_key) return { error: [400, 'Only photos, videos, voice notes and documents can be shared.'] };
+  // Voice messages stay inside ADMS: they can be forwarded to other chats, never shared outside.
+  if (message.message_type === 'audio') return { error: [403, 'Voice messages cannot be shared outside ADMS. Use Forward to send it to another chat.'] };
+  if (!SHAREABLE.includes(message.message_type) || !message.storage_key) return { error: [400, 'Only photos, videos and documents can be shared.'] };
   return { message };
+};
+
+/**
+ * May this person attach this stored file to a chat message? Only a document they may download,
+ * a gallery photo they may view, or a file from one of their own chats — never a guessed key.
+ */
+const mayAttachStorageKey = async (storageKey, user) => {
+  const { source, id } = await resolveByStorageKey(storageKey, user.id);
+  if (!source) return false;
+  if (source === 'chat') return true;
+  let accessLevel = user.access_level;
+  if (!accessLevel) accessLevel = (await pool.query('SELECT access_level FROM users WHERE id = $1', [user.id])).rows[0]?.access_level;
+  const result = await loadShareable(source, id, { ...user, access_level: accessLevel });
+  return !result.error;
 };
 
 /**
@@ -299,4 +315,4 @@ const shareToTeams = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
-module.exports = { createShareLink, openSharedFile, listTargets, createTarget, deleteTarget, shareToTeams };
+module.exports = { createShareLink, openSharedFile, listTargets, createTarget, deleteTarget, shareToTeams, mayAttachStorageKey };

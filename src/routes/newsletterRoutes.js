@@ -5,7 +5,7 @@ const { list, sent, getOne, published, publishedOne, trackingPixel, trackClick, 
 const senderDomainController = require('../controllers/senderDomainController');
 const contactController = require('../controllers/contactController');
 const insights = require('../controllers/campaignInsightsController');
-const { resend, previewAudience } = require('../controllers/newsletterController');
+const { resend, previewAudience, deletionSummary, removeCampaign } = require('../controllers/newsletterController');
 const { requireCampaignView, requireCampaignAdmin, byMethod } = require('../middleware/campaignAccess');
 const sends = require('../controllers/campaignSendController');
 const { rateLimit } = require('../middleware/rateLimit');
@@ -78,6 +78,8 @@ router.get('/:id', getOne);
 router.post('/:id/image', upload.single('image'), uploadImage);
 router.post('/:id/images', upload.array('images', 20), uploadImages);
 router.delete('/:id/images/:imageId', deleteImage);
+router.get('/:id/delete-summary', deletionSummary);
+router.delete('/:id/permanent', sendActionLimit, removeCampaign); // Reports: campaign + its report data
 router.delete('/:id', removeDraft);
 router.post('/', save);
 router.put('/:id', save);
@@ -89,7 +91,7 @@ router.delete('/groups/:id', deleteGroup);
 router.post('/contacts', createContact);
 router.post('/contacts/import', contactController.importContacts);
 router.delete('/contacts/:id', removeContact);
-router.post('/:id/test-send', testSend);
+router.post('/:id/test-send', sendActionLimit, testSend);
 router.post('/templates', saveTemplate);
 router.delete('/templates/:id', removeTemplate);
 
