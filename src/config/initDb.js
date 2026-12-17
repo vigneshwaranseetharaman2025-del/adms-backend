@@ -5,6 +5,7 @@ const initContactSchema = require('./contactSchema');
 const initCampaignSchema = require('./campaignSchema');
 const initRbacSchema = require('./rbacSchema');
 const initNotificationSchema = require('./notificationSchema');
+const initBaseSchema = require('./baseSchema');
 
 const createTables = async () => {
   try {
@@ -390,6 +391,10 @@ const createTables = async () => {
     // Forwarded messages: who wrote the original and when ({ fromUserId, fromName, originalMessageId, originalSentAt }).
     await pool.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS forwarded JSONB;`);
 
+    // Campaign + dashboard-calendar base tables (newsletters, newsletter_tracking, events ...). Must come
+    // before the schema files below, which only ALTER these tables and skip them when missing.
+    await initBaseSchema();
+
     await initAutomationSchema();
     await initEmailAssetSchema();
     await initContactSchema();
@@ -431,6 +436,21 @@ const createTables = async () => {
     await pool.query(`ALTER TABLE newsletter_sender_domains ADD COLUMN IF NOT EXISTS dkim_verified BOOLEAN NOT NULL DEFAULT FALSE;`);
     await pool.query(`ALTER TABLE newsletter_sender_domains ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMP;`);
     await pool.query(`UPDATE newsletter_sender_domains SET spf_verified = TRUE, dkim_verified = TRUE WHERE verified = TRUE;`);
+
+    // Static sender emails: fixed From addresses an administrator allows without domain authentication.
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS newsletter_static_senders (
+        id SERIAL PRIMARY KEY,
+        email VARCHAR(254) NOT NULL UNIQUE,
+        label VARCHAR(100),
+        created_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+    `);
+    await pool.query(`
+      INSERT INTO newsletter_static_senders (email, label)
+      VALUES ('info@advancedgrc.com', 'Advanced GRC'), ('infoshare@chn.aithent.com', 'InfoShare'), ('aithent@aithent.in', 'Aithent')
+      ON CONFLICT (email) DO NOTHING;
+    `);
 
     console.log('Database tables created or confirmed.');
   } catch (error) {

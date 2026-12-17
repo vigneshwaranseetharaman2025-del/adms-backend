@@ -7,7 +7,9 @@ const { fromAddress, getSenderIdentity } = require('../config/mailer');
  * A sender address is authorised when it is:
  *   1. the address the SMTP account is configured to send as (SMTP_FROM, or SMTP_USERNAME), or
  *   2. any address at a sender domain that passed SPF and DKIM checks under Domain authentication
- *      (those messages are DKIM-signed with that domain's key).
+ *      (those messages are DKIM-signed with that domain's key), or
+ *   3. a static sender email an administrator added (no domain authentication needed; sent unsigned
+ *      through the configured SMTP account, so the SMTP provider must be allowed to send as it).
  * Addresses at domains still waiting for verification, or at any other domain, are refused, so
  * nobody can send campaigns as an arbitrary address. SMTP credentials never leave the server.
  */
@@ -42,19 +44,26 @@ const listDomains = async () => {
   )).rows;
 };
 
+const listStaticSenders = async () => {
+  if (!(await tableExists('newsletter_static_senders'))) return [];
+  return (await pool.query('SELECT email, label FROM newsletter_static_senders ORDER BY email')).rows;
+};
+
 /** What the compose screen and the resend dialog need. No secrets. */
 const getSenderOptions = async () => {
   const smtpAddress = bareAddress(fromAddress());
   const identity = await getSenderIdentity().catch(() => ({ from: fromAddress() }));
   const defaultEmail = bareAddress(identity?.from) || smtpAddress;
   const domains = await listDomains();
+  const staticSenders = await listStaticSenders();
   return {
     defaultName: DEFAULT_SENDER_NAME(),
     defaultEmail,
     replyToSupported: true,
     smtpAddress: smtpAddress || null,
     domains: domains.map((d) => ({ domain: d.domain, verified: Boolean(d.verified), spfVerified: Boolean(d.spfVerified), dkimVerified: Boolean(d.dkimVerified), isDefault: Boolean(d.isDefault) })),
-    configured: Boolean(smtpAddress || domains.length)
+    staticSenders: staticSenders.map((r) => ({ email: String(r.email).toLowerCase(), label: r.label || '' })),
+    configured: Boolean(smtpAddress || domains.length || staticSenders.length)
   };
 };
 
@@ -67,13 +76,15 @@ const checkSenderEmail = async (email) => {
   const domain = address.split('@')[1];
   const match = (await listDomains()).find((d) => d.domain.toLowerCase() === domain);
   if (match?.verified) return { ok: true, status: 'authorised', source: 'domain', domain: match.domain };
+  const fixed = (await listStaticSenders()).find((r) => String(r.email).toLowerCase() === address);
+  if (fixed) return { ok: true, status: 'authorised', source: 'static' };
   if (match) {
     return { ok: false, status: 'pending', message: `${match.domain} is not verified yet (SPF ${match.spfVerified ? 'OK' : 'missing'}, DKIM ${match.dkimVerified ? 'OK' : 'missing'}). Finish Domain authentication before sending from it.` };
   }
   return {
     ok: false,
     status: 'not_allowed',
-    message: `You can only send from ${smtpAddress || 'the configured sender address'}${''} or an address at a verified sender domain. Add and verify ${domain} under Domain authentication to use it.`
+    message: `You can only send from ${smtpAddress || 'the configured sender address'}, a saved static sender email, or an address at a verified sender domain. Add this address under Static sender emails, or verify ${domain} under Domain authentication.`
   };
 };
 

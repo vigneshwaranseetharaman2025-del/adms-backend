@@ -11,6 +11,7 @@ const {
   getProfile,
   updateProfile,
   uploadProfilePhoto,
+  deleteProfilePhoto,
   listUsers,
   usersSummary,
   managerOptions,
@@ -51,6 +52,7 @@ router.post('/change-password', authenticateToken, changePassword);
 router.get('/profile', authenticateToken, getProfile);
 router.put('/profile', authenticateToken, updateProfile);
 router.post('/profile/photo', authenticateToken, upload.single('file'), uploadProfilePhoto);
+router.delete('/profile/photo', authenticateToken, deleteProfilePhoto);
 // Users and roles. Every route checks the caller's capability (config/accessPolicy.js);
 // handlers add the finer rules (e.g. only a Superadmin may change a Superadmin).
 router.get('/users', authenticateToken, requireCapability('users.view'), listUsers);

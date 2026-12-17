@@ -64,7 +64,13 @@ app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
 
 app.use((err, req, res, next) => {
   console.error(err);
-  res.status(err.status || 500).json({ message: err.message || 'Server Error' });
+  const status = err.status || 500;
+  // In production, never send database / internal wording (e.g. 'relation "x" does not exist') to the browser.
+  // The full error stays in the server log above.
+  const message = status >= 500 && process.env.NODE_ENV === 'production'
+    ? 'Something went wrong on the server. Please try again, and contact your administrator if it continues.'
+    : err.message || 'Server Error';
+  res.status(status).json({ message });
 });
 
 initDb()

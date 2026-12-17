@@ -81,14 +81,28 @@ const getRecentGalleries = async () => (await pool.query(
    LIMIT 8`
 )).rows;
 
+// Each dashboard widget loads on its own: if one query fails (for example a table that is not there
+// yet on a brand-new database) that widget shows empty and the others still load. Before this, one
+// failing query rejected the whole Promise.all and the entire dashboard came back blank.
+const settle = async (label, promise, fallback) => {
+  try {
+    return await promise;
+  } catch (error) {
+    console.error(`[dashboard] "${label}" failed:`, error.message);
+    return fallback;
+  }
+};
+
 const getDashboardSummary = async (userId, accessUserId = null) => {
-  const [[favorites, downloads, shared], recentActivity, events, templates, policies, galleries] = await Promise.all([
-    Promise.all([getFavorites(userId), getDownloads(userId), getShared(userId)]),
-    getRecentActivity(),
-    getEvents(),
-    getCurrentYearTemplates(4, accessUserId),
-    getDashboardDocuments('polic', 2, accessUserId),
-    getRecentGalleries(),
+  const [favorites, downloads, shared, recentActivity, events, templates, policies, galleries] = await Promise.all([
+    settle('favorites', getFavorites(userId), []),
+    settle('downloads', getDownloads(userId), []),
+    settle('shared', getShared(userId), []),
+    settle('recentActivity', getRecentActivity(), []),
+    settle('events', getEvents(), []),
+    settle('templates', getCurrentYearTemplates(4, accessUserId), []),
+    settle('policies', getDashboardDocuments('polic', 2, accessUserId), []),
+    settle('galleries', getRecentGalleries(), []),
   ]);
   return {
     documents: { templates, policies },

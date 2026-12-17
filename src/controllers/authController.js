@@ -26,6 +26,7 @@ const {
   findManagerOptions,
   findManagerIdByName,
   setUserAccessLevel,
+  clearUserProfilePhoto,
 } = require('../models/userModel');
 const pool = require('../config/db');
 const {
@@ -315,14 +316,40 @@ const updateProfile = async (req, res, next) => {
   }
 };
 
+// Storage key of a profile photo URL written by uploadProfilePhoto (null for anything else).
+const profilePhotoKey = (url) => {
+  const match = String(url || '').split('?')[0].match(/(profile-photos\/[^\s]+)$/);
+  if (!match) return null;
+  const key = decodeURIComponent(match[1]);
+  return key.includes('..') ? null : key;
+};
+
+// Deleting the old file is housekeeping: a failure must never fail the request the person made.
+const deleteStoredPhoto = async (url) => {
+  const key = profilePhotoKey(url);
+  if (!key || typeof storage.delete !== 'function') return;
+  try {
+    await storage.delete(key);
+  } catch (error) {
+    console.warn('[profile] could not delete old profile photo:', error.message);
+  }
+};
+
+const PHOTO_EXTENSIONS = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' };
+
 const uploadProfilePhoto = async (req, res, next) => {
   try {
     const file = req.file;
     if (!file) {
       return res.status(400).json({ message: 'Profile photo file is required.' });
     }
+    if (!String(file.mimetype || '').startsWith('image/')) {
+      return res.status(400).json({ message: 'Please choose an image file.' });
+    }
 
-    const ext = file.originalname.includes('.') ? file.originalname.slice(file.originalname.lastIndexOf('.')) : '';
+    const previous = await findUserById(req.user.id);
+    const ext = PHOTO_EXTENSIONS[file.mimetype]
+      || (file.originalname.includes('.') ? file.originalname.slice(file.originalname.lastIndexOf('.')).replace(/[^.a-zA-Z0-9]/g, '') : '');
     const storageKey = `profile-photos/${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}${ext}`;
     await storage.upload(storageKey, file.buffer, file.mimetype);
 
@@ -341,7 +368,22 @@ const uploadProfilePhoto = async (req, res, next) => {
     if (!updatedUser) {
       return res.status(404).json({ message: 'User not found.' });
     }
+    // The replaced picture is no longer used anywhere: free its file.
+    if (previous?.profile_photo_url && previous.profile_photo_url !== profilePhotoUrl) await deleteStoredPhoto(previous.profile_photo_url);
 
+    res.json({ user: await buildSessionUser(req.user.id) });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Removes the person's own profile picture; the app shows their initials again.
+const deleteProfilePhoto = async (req, res, next) => {
+  try {
+    const stored = await findUserById(req.user.id);
+    if (!stored) return res.status(404).json({ message: 'User not found.' });
+    await clearUserProfilePhoto(req.user.id);
+    if (stored.profile_photo_url) await deleteStoredPhoto(stored.profile_photo_url);
     res.json({ user: await buildSessionUser(req.user.id) });
   } catch (error) {
     next(error);
@@ -722,6 +764,7 @@ module.exports = {
   getProfile,
   updateProfile,
   uploadProfilePhoto,
+  deleteProfilePhoto,
   listUsers,
   usersSummary,
   managerOptions,

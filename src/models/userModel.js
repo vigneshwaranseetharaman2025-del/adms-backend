@@ -68,6 +68,11 @@ const getUserProfile = async (id) => {
  * (a user id, or null to clear) to change the manager link; users.manager then keeps
  * that manager's name for older code.
  */
+/** Removes the profile picture (sets it to NULL; updateUserProfile cannot, because it keeps the old value for NULL). */
+const clearUserProfilePhoto = async (id, db = pool) => (
+  (await db.query('UPDATE users SET profile_photo_url = NULL WHERE id = $1 RETURNING id', [id])).rows[0] || null
+);
+
 const updateUserProfile = async (
   id,
   {
@@ -338,6 +343,7 @@ module.exports = {
   updateUserPassword,
   getUserProfile,
   updateUserProfile,
+  clearUserProfilePhoto,
   setPasswordResetToken,
   findUserByResetToken,
   findUserByRefreshToken,

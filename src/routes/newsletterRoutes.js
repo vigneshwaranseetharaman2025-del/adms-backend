@@ -3,6 +3,7 @@ const multer = require('multer');
 const { authenticateToken } = require('../middleware/authMiddleware');
 const { list, sent, getOne, published, publishedOne, trackingPixel, trackClick, stats, createContact, removeContact, tracking, groups, createGroup, updateGroup, deleteGroup, uploadImage, uploadImages, getImage, getImageAsset, deleteImage, removeDraft, save, send, sendProgress, cancelSend, testSend, listTemplates, saveTemplate, removeTemplate } = require('../controllers/newsletterController');
 const senderDomainController = require('../controllers/senderDomainController');
+const staticSenderController = require('../controllers/staticSenderController');
 const contactController = require('../controllers/contactController');
 const insights = require('../controllers/campaignInsightsController');
 const { resend, previewAudience, deletionSummary, removeCampaign } = require('../controllers/newsletterController');
@@ -44,6 +45,10 @@ router.post('/sender-domains', requireAdmin, senderDomainController.create);
 router.post('/sender-domains/:id/verify', requireAdmin, senderDomainController.verify);
 router.put('/sender-domains/:id/default', requireAdmin, senderDomainController.setDefault);
 router.delete('/sender-domains/:id', requireAdmin, senderDomainController.remove);
+// Static sender emails: allowed From addresses that need no domain authentication.
+router.get('/static-senders', requireAdmin, staticSenderController.list);
+router.post('/static-senders', requireAdmin, staticSenderController.create);
+router.delete('/static-senders/:id', requireAdmin, staticSenderController.remove);
 // Everything else: reading needs "Campaigns: view", changing or sending needs "Campaigns: edit & send".
 router.use(byMethod);
 router.get('/dashboard', insights.dashboard);
